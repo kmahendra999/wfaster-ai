@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, dayLabel, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type Meeting, type ModelsInfo, type Status } from "./api";
+import { api, dayLabel, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type Meeting, type ModelsInfo, type Settings, type Status } from "./api";
 import MeetingView from "./MeetingView";
 import SettingsView from "./SettingsView";
 import DictationView from "./DictationView";
@@ -15,8 +15,23 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [models, setModels] = useState<ModelsInfo | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<number[] | null>(null);
+
+  // Search titles, notes, "My thoughts" and transcripts (local SQLite).
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setHits(null);
+      return;
+    }
+    const t = setTimeout(() => api.search(q).then(setHits).catch(() => setHits([])), 250);
+    return () => clearTimeout(t);
+  }, [query, meetings]);
 
   const refresh = useCallback(async () => {
+    api.settings().then(setSettings).catch(() => {});
     const [s, m] = await Promise.all([api.status(), api.meetings()]);
     setStatus((prev) => {
       // Notes started from the tray, a prompt or a shortcut: jump to the live meeting.
@@ -79,14 +94,14 @@ export default function App() {
 
   const groups = useMemo(() => {
     const out: { label: string; items: Meeting[] }[] = [];
-    for (const m of meetings) {
+    for (const m of hits ? meetings.filter((x) => hits.includes(x.id)) : meetings) {
       const label = dayLabel(m.startedAt);
       const g = out.find((x) => x.label === label);
       if (g) g.items.push(m);
       else out.push({ label, items: [m] });
     }
     return out;
-  }, [meetings]);
+  }, [meetings, hits]);
 
   const meetingApps = status?.micApps.filter((a) => a.meeting) ?? [];
   const missingModels = models?.required.filter((r) => !r.present) ?? [];
@@ -135,8 +150,21 @@ export default function App() {
           <div className="warn" key={w}>{w}</div>
         ))}
 
+        {meetings.length > 0 && (
+          <div className="side-search">
+            <input
+              type="search"
+              placeholder="Search meetings"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              aria-label="Search meetings, notes and transcripts"
+            />
+          </div>
+        )}
+
         <nav className="meeting-list">
-          {groups.length === 0 && <p className="muted small pad">No meetings yet.</p>}
+          {groups.length === 0 && <p className="muted small pad">{hits ? `Nothing matches “${query.trim()}”.` : "No meetings yet."}</p>}
           {groups.map((g) => (
             <div key={g.label}>
               <div className="group-label">{g.label}</div>
@@ -170,7 +198,15 @@ export default function App() {
 
       <main className="content">
         {view.kind === "meeting" && (
-          <MeetingView key={view.id} id={view.id} recording={recording?.meetingId === view.id} onDeleted={() => { setView({ kind: "home" }); refresh(); }} onToast={setToast} />
+          <MeetingView
+            key={view.id}
+            id={view.id}
+            recording={recording?.meetingId === view.id}
+            otherRecording={!!recording && recording.meetingId !== view.id}
+            showLive={settings?.showLiveTranscript ?? true}
+            onDeleted={() => { setView({ kind: "home" }); refresh(); }}
+            onToast={setToast}
+          />
         )}
         {view.kind === "settings" && <SettingsView status={status} onToast={setToast} onModels={setModels} />}
         {view.kind === "dictation" && <DictationView onToast={setToast} onSettings={() => setView({ kind: "settings" })} />}

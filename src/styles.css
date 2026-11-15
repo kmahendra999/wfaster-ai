@@ -262,3 +262,61 @@ html[data-window="prompt"] body { background: var(--panel); }
 .prompt .x { margin-left: auto; border: none; background: none; font-size: 18px; line-height: 1; padding: 0 4px; color: var(--muted); }
 .prompt-body { color: var(--muted); font-size: 13px; flex: 1; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .prompt-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.prompt-warning { background: var(--warn); }
+
+/* ---- sidebar search */
+.side-search { margin: 6px 0 2px; }
+.side-search input {
+  width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: var(--panel);
+}
+
+/* ---- meeting page: Resume, tabs, pane bars */
+button.resume { display: inline-flex; align-items: center; gap: 6px; }
+.tabs .sparkle { color: var(--accent); font-size: 12px; }
+.meeting > .notes, .meeting > .thoughts, .meeting > .transcript-pane { flex: 1; min-height: 0; }
+.pane-bar {
+  display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: var(--radius);
+  background: var(--bg); border: 1px solid var(--line);
+}
+.pane-label { font-size: 12px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); margin-right: auto; }
+.pane-search { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; background: var(--panel); width: 220px; max-width: 45%; }
+.icon-btn { border: none; background: none; padding: 2px 8px; font-size: 16px; line-height: 1; color: var(--muted); }
+.icon-btn[aria-pressed="true"] { color: var(--accent); }
+mark { background: var(--warn-soft); color: inherit; border-radius: 3px; padding: 0 1px; }
+
+/* ---- My thoughts */
+.thoughts { display: flex; flex-direction: column; gap: 10px; padding: 20px 32px 24px; max-width: 860px; width: 100%; }
+.thoughts-ready { color: var(--muted); }
+.thoughts-input {
+  flex: 1; min-height: 220px; resize: none; font: inherit; line-height: 1.6; color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; background: var(--panel);
+}
+.thoughts-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ---- transcript as speaker turns with chat bubbles */
+.transcript-pane { display: flex; flex-direction: column; gap: 10px; padding: 16px 32px 0; max-width: 900px; width: 100%; }
+.transcript-pane .transcript { padding: 4px 0 32px; gap: 14px; }
+.turn { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.turn-head { display: flex; align-items: baseline; gap: 8px; }
+.turn-who { font-size: 13px; font-weight: 700; }
+.turn-me .turn-who { color: var(--me); }
+.turn-others .turn-who { color: var(--others); }
+.turn-time { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.bubble {
+  position: relative; max-width: 92%; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 12px; padding: 7px 12px; line-height: 1.5;
+}
+.bubble p { margin: 0; white-space: pre-wrap; }
+.bubble-actions {
+  position: absolute; top: -12px; right: 8px; display: none; gap: 2px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 8px; padding: 1px; box-shadow: var(--shadow);
+}
+.bubble:hover .bubble-actions, .bubble:focus-within .bubble-actions { display: flex; }
+.bubble-actions button { border: none; background: none; font-size: 12px; padding: 2px 8px; color: var(--muted); }
+.bubble-actions button:hover { color: var(--text); }
+.bubble.editing { width: 92%; }
+.bubble.editing textarea {
+  width: 100%; min-height: 64px; resize: vertical; font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--accent); border-radius: 8px; padding: 6px 8px;
+}
+.bubble-edit-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }

@@ -6,6 +6,11 @@ transcript or note ever leaves the machine.
 - **Meeting notetaker**: detects when Zoom, Teams, Slack, WhatsApp, Discord, Webex or a browser call starts using the
   microphone, records your mic ("You") and the computer audio ("Others") without a bot, shows a live transcript, then
   writes a summary, key points, decisions, homework (action items with owner and due date) and open questions.
+  Each meeting has three tabs like Wispr Flow's: **My thoughts** (a private notepad the AI uses as hints),
+  **Transcript** (speaker turns as chat bubbles; search, copy, edit or delete a line) and **Summary** (reading time,
+  copy). **Resume** keeps recording into a finished meeting; meetings can be searched by title, notes or transcript.
+  Notetaker settings: maximum recording length (3 h, with a 5-minute warning), start/stop shortcut (Win + Alt + M by
+  default), live transcript on/off, and hiding wfaster from screen sharing.
 - **Dictation**: hold **Ctrl + Win** (configurable), speak, let go; the text is typed into whatever app has the cursor,
   with grammar, punctuation, filler words and self-corrections fixed. Space while holding = hands-free, Esc = cancel.
 

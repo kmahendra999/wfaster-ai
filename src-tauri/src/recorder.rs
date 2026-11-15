@@ -67,27 +67,63 @@ impl TrackState {
     }
 }
 
+/// Length of the saved recording on the meeting timeline (the longer of the two tracks), in ms.
+pub fn recorded_ms(app: &AppHandle, meeting_id: i64) -> Option<i64> {
+    [Track::Me, Track::Others]
+        .into_iter()
+        .filter_map(|t| hound::WavReader::open(wav_path(app, meeting_id, t)).ok())
+        .map(|r| r.duration() as i64 / 16)
+        .max()
+}
+
+/// Opens the track's WAV for writing. A resumed meeting (`offset_ms` > 0) continues the existing file, padded
+/// with silence up to the resume point so both tracks stay on the same timeline as the transcript.
+fn open_wav(path: &PathBuf, offset_ms: i64) -> Option<Wav> {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let target = (offset_ms.max(0) as u64) * 16;
+    let (mut w, have) = if offset_ms > 0 && path.is_file() {
+        let have = hound::WavReader::open(path).map(|r| r.duration() as u64).unwrap_or(0);
+        (hound::WavWriter::append(path).ok()?, have)
+    } else {
+        (hound::WavWriter::create(path, spec).ok()?, 0)
+    };
+    for _ in have..target {
+        let _ = w.write_sample(0i16);
+    }
+    Some(w)
+}
+
 impl Session {
-    pub fn start(app: &AppHandle, meeting_id: i64, started_at: i64, source_app: Option<String>, system_audio: bool, keep_audio: bool) -> Result<(Self, Vec<String>)> {
+    /// `offset_ms` is where this recording starts on the meeting timeline: 0 for a new meeting, the length
+    /// recorded so far when resuming.
+    pub fn start(
+        app: &AppHandle,
+        meeting_id: i64,
+        started_at: i64,
+        source_app: Option<String>,
+        system_audio: bool,
+        keep_audio: bool,
+        offset_ms: i64,
+    ) -> Result<(Self, Vec<String>)> {
         let (tx, rx) = mpsc::channel::<(Track, Vec<f32>)>();
         let (capture, warnings) = audio::start_capture(system_audio, tx)?;
         let state = app.state::<AppState>();
         let live_tx = state.live_tx.clone();
         let backlog = state.backlog.clone();
-        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         let mut tracks: Vec<TrackState> = [Track::Me, Track::Others]
             .into_iter()
             .map(|t| TrackState {
                 track: t,
                 chunker: Chunker::default(),
-                wav: if keep_audio { hound::WavWriter::create(wav_path(app, meeting_id, t), spec).ok() } else { None },
+                wav: if keep_audio { open_wav(&wav_path(app, meeting_id, t), offset_ms) } else { None },
                 last_audio: Instant::now(),
             })
             .collect();
         let t0 = Instant::now();
         let proc = std::thread::Builder::new().name("recorder".into()).spawn(move || {
             let send = |track: Track, chunks: Vec<Chunk>| {
-                for chunk in chunks {
+                for mut chunk in chunks {
+                    chunk.start_ms += offset_ms;
                     backlog.fetch_add(1, Ordering::SeqCst);
                     let _ = live_tx.send(LiveJob::Chunk { meeting_id, track, chunk });
                 }
@@ -419,6 +455,32 @@ pub fn backlog_counter() -> Arc<AtomicUsize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Resume appends to the saved recording, padded with silence so it lines up with the transcript.
+    #[test]
+    fn resume_appends_to_wav_and_pads_to_the_resume_point() {
+        let dir = std::env::temp_dir().join(format!("wfaster-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-me.wav");
+        let mut w = open_wav(&path, 0).unwrap();
+        for _ in 0..16_000 {
+            w.write_sample(1000i16).unwrap(); // 1 s of audio
+        }
+        w.finalize().unwrap();
+
+        let mut w = open_wav(&path, 3_000).unwrap(); // resume at 3 s
+        for _ in 0..8_000 {
+            w.write_sample(2000i16).unwrap(); // 0.5 s more
+        }
+        w.finalize().unwrap();
+
+        let samples: Vec<i16> = hound::WavReader::open(&path).unwrap().samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len(), 3_500 * 16);
+        assert_eq!(samples[0], 1000);
+        assert!(samples[16_000..48_000].iter().all(|&s| s == 0), "gap is silence");
+        assert_eq!(samples[48_000], 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Cases taken from a real test recording on laptop speakers.
     #[test]

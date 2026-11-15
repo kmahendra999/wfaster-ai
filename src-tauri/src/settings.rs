@@ -44,6 +44,14 @@ pub struct Settings {
     pub dictation_cleanup: bool,
     /// Small LLM used for dictation cleanup.
     pub dictation_model: String,
+    /// Notes stop automatically at this length (with a warning 5 minutes before). 0 = no limit.
+    pub max_recording_minutes: u32,
+    /// Show the transcript while the meeting is being recorded.
+    pub show_live_transcript: bool,
+    /// Keep wfaster's windows out of screenshots and screen sharing.
+    pub hide_from_capture: bool,
+    /// Global shortcut that starts/stops notes: "win+alt+m" | "ctrl+alt+m" | "ctrl+shift+m" | "off".
+    pub notes_hotkey: String,
 }
 
 impl Default for Settings {
@@ -66,6 +74,10 @@ impl Default for Settings {
             dictation_hotkey: "ctrl+win".into(),
             dictation_cleanup: true,
             dictation_model: DICTATION_LLM_DEFAULT.into(),
+            max_recording_minutes: 180,
+            show_live_transcript: true,
+            hide_from_capture: false,
+            notes_hotkey: "win+alt+m".into(),
         }
     }
 }

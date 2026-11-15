@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, on, type PromptPayload } from "./api";
 
-const AUTO_HIDE: Record<PromptPayload["kind"], number> = { detected: 45_000, started: 8_000, ready: 20_000, error: 20_000 };
+const AUTO_HIDE: Record<PromptPayload["kind"], number> = { detected: 45_000, started: 8_000, ready: 20_000, warning: 60_000, error: 20_000 };
 
 /** The small always-on-top card in the corner of the screen. */
 export default function Prompt() {
@@ -35,7 +35,7 @@ export default function Prompt() {
       break;
     case "started":
       title = "Taking notes";
-      body = `Recording your ${p.app} meeting. Notes will be ready when it ends.`;
+      body = `Recording your ${p.app ? `${p.app} ` : ""}meeting. Notes will be ready when it ends.`;
       actions = [
         ["Open", () => { close(); api.openMeeting(p.meetingId); }, true],
         ["Stop", () => { close(); api.stop(); }, false],
@@ -47,6 +47,14 @@ export default function Prompt() {
       actions = [
         ["View notes", () => { close(); api.openMeeting(p.meetingId); }, true],
         ["Dismiss", close, false],
+      ];
+      break;
+    case "warning":
+      title = "Recording ends soon";
+      body = p.message;
+      actions = [
+        ["Stop now", () => { close(); api.stop(); }, false],
+        ["Keep going", close, true],
       ];
       break;
     case "error":

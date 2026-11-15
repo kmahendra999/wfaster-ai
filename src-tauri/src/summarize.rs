@@ -43,6 +43,9 @@ recognition, so expect small recognition errors and mixed languages (for example
 labelled \"Me\" are the person who recorded the meeting: in every field call this person \"You\" (never \"Me\" \
 or \"the recorder\"). \
 Lines labelled \"Others\" are the other participants (possibly several people) heard through the computer. \
+Words like \"I\", \"me\" or \"my\" refer to whoever is speaking on that line: \"I will ...\" on an \"Others\" line is \
+a task for that other participant (their name if it was said, otherwise \"Unassigned\"), never for \"You\". Only \
+\"Me\" lines are \"You\". \
 Only use what is in the transcript: never invent names, numbers, dates or tasks.\n\
 Return JSON with:\n\
 - title: a short, specific meeting title (max 8 words)\n\
@@ -96,6 +99,17 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
     let pass = segs.first().map(|s| s.pass.clone()).unwrap_or_else(|| "live".into());
     let transcript = format_transcript(&segs);
     let system = format!("{SYSTEM}\nWrite all notes in {language}.");
+    // "My thoughts": what the user typed during the meeting. Short, but it says what mattered to them.
+    let user_notes = db.get_meeting(meeting_id)?.map(|m| m.user_notes).unwrap_or_default();
+    let hints = if user_notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nThe person who recorded the meeting typed these notes during it. Treat them as hints about what \
+             mattered (they may be terse); still only report what the transcript supports:\n{}",
+            user_notes.trim()
+        )
+    };
 
     let mut notes = if transcript.trim().len() < 40 {
         json!({
@@ -106,7 +120,7 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
     } else {
         let parts = split_parts(&transcript);
         if parts.len() == 1 {
-            engines.chat_json(model, &system, &format!("Transcript:\n{transcript}"), &schema(), 3_000).await?
+            engines.chat_json(model, &system, &format!("Transcript:\n{transcript}{hints}"), &schema(), 3_000).await?
         } else {
             let mut partials = Vec::new();
             for (i, p) in parts.iter().enumerate() {
@@ -116,7 +130,7 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
             let user = format!(
                 "These are notes for consecutive parts of ONE meeting. Merge them into a single set of notes: \
                  combine the summaries, keep every distinct key point, decision, homework item and open question, \
-                 and remove duplicates.\n{}",
+                 and remove duplicates.\n{}{hints}",
                 serde_json::to_string_pretty(&partials)?
             );
             engines.chat_json(model, &system, &user, &schema(), 3_000).await?
@@ -141,6 +155,8 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
             item["task"] = json!(capitalize(&task));
         }
     }
+    drop_decisions_that_are_tasks(&mut notes);
+    fix_task_owners(&mut notes, &segs);
     notes["transcriptPass"] = json!(pass);
     notes["model"] = json!(model);
     notes["generatedAt"] = json!(chrono::Utc::now().timestamp_millis());
@@ -150,6 +166,86 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
     }
     db.set_notes(meeting_id, &notes)?;
     Ok(())
+}
+
+fn content_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Small models often repeat homework as decisions ("Rahul will fix the crash"). A decision whose words are
+/// mostly those of a homework task is that task, so it is dropped from the decisions.
+pub(crate) fn drop_decisions_that_are_tasks(notes: &mut Value) {
+    let tasks: Vec<Vec<String>> = notes["homework"]
+        .as_array()
+        .map(|a| a.iter().map(|h| content_words(h["task"].as_str().unwrap_or_default())).collect())
+        .unwrap_or_default();
+    if let Some(decisions) = notes.get_mut("decisions").and_then(|d| d.as_array_mut()) {
+        decisions.retain(|d| {
+            let words = content_words(d.as_str().unwrap_or_default());
+            !tasks.iter().any(|t| {
+                !t.is_empty() && t.iter().filter(|w| words.contains(w)).count() * 10 >= t.len() * 7
+            })
+        });
+    }
+}
+
+/// "I will prepare the release notes" said by another participant is their task, but small models still give it
+/// to "You" (the recorder). A "You" task whose source line is an "Others" line in the first person, not
+/// addressed to "you", is reassigned to "Unassigned" (we can't tell which of the others said it).
+pub(crate) fn fix_task_owners(notes: &mut Value, segs: &[Segment]) {
+    let lines: Vec<(&str, String, Vec<String>)> =
+        segs.iter().map(|s| (s.speaker.as_str(), s.text.to_lowercase(), content_words(&s.text))).collect();
+    let mut reassigned: Vec<Vec<String>> = Vec::new();
+    let Some(items) = notes.get_mut("homework").and_then(|h| h.as_array_mut()) else { return };
+    for item in items.iter_mut() {
+        let owner = item["owner"].as_str().unwrap_or_default();
+        if owner != "You" && owner != "Me" {
+            continue;
+        }
+        let task = content_words(item["task"].as_str().unwrap_or_default());
+        if task.is_empty() {
+            continue;
+        }
+        let best = lines
+            .iter()
+            .map(|l| (task.iter().filter(|w| l.2.contains(w)).count(), l))
+            .max_by_key(|(n, _)| *n);
+        let Some((hits, (speaker, text, _))) = best else { continue };
+        if hits * 2 < task.len() || *speaker != "others" {
+            continue;
+        }
+        let padded = format!(" {} ", text.replace(|c: char| !c.is_alphanumeric() && c != '\'', " "));
+        let first_person = [" i will ", " i'll ", " i am going to ", " i'm going to ", " i can ", " let me ", " मैं "]
+            .iter()
+            .any(|p| padded.contains(p));
+        let to_you = padded.contains(" you ") || padded.contains(" your ");
+        if first_person && !to_you {
+            item["owner"] = json!("Unassigned");
+            reassigned.push(task);
+        }
+    }
+    // The same mistake shows up in key points and decisions as "You will ..." sentences about that task.
+    for key in ["keyPoints", "decisions"] {
+        if let Some(list) = notes.get_mut(key).and_then(|l| l.as_array_mut()) {
+            for entry in list.iter_mut() {
+                let Some(text) = entry.as_str() else { continue };
+                let words = content_words(text);
+                let about_task = reassigned.iter().any(|t| t.iter().filter(|w| words.contains(w)).count() * 10 >= t.len() * 7);
+                if about_task {
+                    for prefix in ["You will ", "You'll ", "You are going to "] {
+                        if let Some(rest) = text.strip_prefix(prefix) {
+                            *entry = json!(format!("Another participant will {rest}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -226,6 +322,57 @@ mod tests {
         assert_eq!(parts.len(), 4); // 29 lines of 1,001 chars fit in each 30,000-char part
         assert_eq!(parts.concat().lines().count(), 100);
         assert!(parts.iter().all(|p| p.len() <= PART_CHARS + 1_001));
+    }
+
+    /// From a real test run: the model listed every task again under decisions.
+    #[test]
+    fn decisions_that_repeat_homework_are_dropped() {
+        let mut notes = json!({
+            "decisions": [
+                "The mobile app launch date is moved from Friday to next Monday due to incomplete testing.",
+                "Rahul will fix the login crash on Android before Wednesday.",
+                "Priya will send the updated test report to the whole team by Thursday.",
+                "You will prepare the release notes by Saturday."
+            ],
+            "homework": [
+                { "task": "Send the updated test report to the whole team", "owner": "Priya", "due": "by Thursday" },
+                { "task": "Fix the login crash on Android", "owner": "Rahul", "due": "before Wednesday" },
+                { "task": "Prepare the release notes", "owner": "Unassigned", "due": "by Saturday" }
+            ]
+        });
+        drop_decisions_that_are_tasks(&mut notes);
+        assert_eq!(
+            notes["decisions"],
+            json!(["The mobile app launch date is moved from Friday to next Monday due to incomplete testing."])
+        );
+    }
+
+    /// From a real test run: "I will prepare the release notes" came from the computer audio, yet was given to You.
+    #[test]
+    fn first_person_tasks_from_others_are_not_given_to_you() {
+        let segs = vec![
+            seg("others", 16_000, 20_000, "Priya, please send the updated test report to the whole team by Thursday."),
+            seg("others", 35_490, 38_000, "Also, I will prepare the release notes by Saturday."),
+            seg("others", 40_000, 44_000, "Can you update the pricing page before the launch?"),
+            seg("me", 50_000, 52_000, "I will share the slides tonight."),
+        ];
+        let mut notes = json!({
+            "keyPoints": ["You will prepare the release notes by Saturday.", "You will share the slides tonight."],
+            "decisions": [],
+            "homework": [
+                { "task": "Prepare the release notes", "owner": "You", "due": "by Saturday" },
+                { "task": "Update the pricing page", "owner": "You", "due": "before the launch" },
+                { "task": "Share the slides", "owner": "You", "due": "tonight" },
+                { "task": "Send the updated test report to the whole team", "owner": "Priya", "due": "by Thursday" }
+            ]
+        });
+        fix_task_owners(&mut notes, &segs);
+        let owners: Vec<&str> = notes["homework"].as_array().unwrap().iter().map(|h| h["owner"].as_str().unwrap()).collect();
+        assert_eq!(owners, vec!["Unassigned", "You", "You", "Priya"]);
+        assert_eq!(
+            notes["keyPoints"],
+            json!(["Another participant will prepare the release notes by Saturday.", "You will share the slides tonight."])
+        );
     }
 
     #[test]

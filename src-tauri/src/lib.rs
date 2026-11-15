@@ -16,8 +16,10 @@ use recorder::{LiveJob, PostJob, Session};
 use serde::Serialize;
 use serde_json::{json, Value};
 use settings::Settings;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WindowEvent, Wry};
@@ -36,6 +38,8 @@ pub struct AppState {
     prompt: Mutex<Option<Value>>,
     tray_toggle: Mutex<Option<MenuItem<Wry>>>,
     warnings: Mutex<Vec<String>>,
+    /// Set when the start/stop-notes shortcut could not be registered.
+    hotkey_warning: Mutex<Option<String>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -46,10 +50,25 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 // ---------------------------------------------------------------- recording control
 
+/// Bumped on every start/resume, so a max-length timer only ever stops the recording it was started for.
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
 pub fn start_recording(app: &AppHandle, source_app: Option<String>) -> anyhow::Result<i64> {
+    begin_recording(app, source_app, None)
+}
+
+/// "Resume": keep recording into an existing meeting; the new audio and transcript continue its timeline.
+pub fn resume_recording(app: &AppHandle, meeting_id: i64) -> anyhow::Result<i64> {
+    begin_recording(app, None, Some(meeting_id))
+}
+
+fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i64>) -> anyhow::Result<i64> {
     let state = app.state::<AppState>();
     let mut session = state.session.lock().unwrap();
     if let Some(s) = session.as_ref() {
+        if resume.is_some_and(|id| id != s.meeting_id) {
+            anyhow::bail!("Another meeting is being recorded. Stop it first, then resume this one.");
+        }
         return Ok(s.meeting_id);
     }
     let settings = state.settings.read().unwrap().clone();
@@ -59,23 +78,51 @@ pub fn start_recording(app: &AppHandle, source_app: Option<String>) -> anyhow::R
             settings.live_model
         );
     }
-    let started_at = chrono::Utc::now().timestamp_millis();
-    let title = match &source_app {
-        Some(a) => format!("{a} meeting"),
-        None => "Meeting notes".to_string(),
+    let now = chrono::Utc::now().timestamp_millis();
+    let (id, source_app, offset_ms) = match resume {
+        Some(id) => {
+            let m = state.db.get_meeting(id)?.ok_or_else(|| anyhow::anyhow!("Meeting not found"))?;
+            if ["transcribing", "summarizing", "refining"].contains(&m.status.as_str()) {
+                anyhow::bail!("This meeting's notes are still being written. Resume it once they are ready.");
+            }
+            let last_segment = state.db.segments(id, Some("live"))?.iter().map(|s| s.end_ms).max().unwrap_or(0);
+            let offset = recorder::recorded_ms(app, id)
+                .unwrap_or_else(|| m.ended_at.unwrap_or(now) - m.started_at)
+                .max(last_segment)
+                .max(0);
+            state.db.reopen(id)?;
+            (id, m.app.clone(), offset)
+        }
+        None => {
+            let title = match &source_app {
+                Some(a) => format!("{a} meeting"),
+                None => "Meeting notes".to_string(),
+            };
+            (state.db.create_meeting(&title, source_app.as_deref(), now)?, source_app, 0)
+        }
     };
-    let id = state.db.create_meeting(&title, source_app.as_deref(), started_at)?;
-    match Session::start(app, id, started_at, source_app, settings.capture_system_audio, settings.keep_audio) {
+    // The session clock counts from the start of the meeting timeline, so a resumed meeting continues its timer.
+    match Session::start(app, id, now - offset_ms, source_app, settings.capture_system_audio, settings.keep_audio, offset_ms) {
         Ok((s, warnings)) => {
             *session = Some(s);
             *state.warnings.lock().unwrap() = warnings;
         }
         Err(e) => {
-            let _ = state.db.set_status(id, "error", Some(&format!("{e:#}")));
+            let msg = format!("{e:#}");
+            if resume.is_some() {
+                let _ = state.db.set_ended(id, now);
+                let _ = state.db.set_status(id, "stopped", Some(&msg));
+            } else {
+                let _ = state.db.set_status(id, "error", Some(&msg));
+            }
             return Err(e);
         }
     }
     drop(session);
+    let generation = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if settings.max_recording_minutes > 0 {
+        spawn_length_limit(app.clone(), id, generation, settings.max_recording_minutes);
+    }
     // Make sure the speech engine is warm.
     let h = app.clone();
     let model = settings.live_model.clone();
@@ -94,12 +141,112 @@ pub fn stop_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
     let Some(session) = state.session.lock().unwrap().take() else { return };
     let id = session.meeting_id;
-    let _ = state.db.set_ended(id, chrono::Utc::now().timestamp_millis());
+    // End = start of the meeting + length of its timeline. For a resumed meeting the pause between
+    // stop and resume is not part of the meeting (session.started_at already accounts for it).
+    let now = chrono::Utc::now().timestamp_millis();
+    let ended = state.db.get_meeting(id).ok().flatten().map(|m| m.started_at + (now - session.started_at)).unwrap_or(now);
+    let _ = state.db.set_ended(id, ended);
     let _ = state.db.set_status(id, "transcribing", None);
     session.stop();
     state.warnings.lock().unwrap().clear();
     status_changed(app);
     let _ = app.emit("meeting-updated", json!({ "id": id }));
+}
+
+fn limit_label(minutes: u32) -> String {
+    if minutes % 60 == 0 { format!("{}-hour", minutes / 60) } else { format!("{minutes}-minute") }
+}
+
+/// Maximum recording length: warn 5 minutes before, then stop (the notes are written as usual).
+fn spawn_length_limit(app: AppHandle, meeting_id: i64, generation: u64, minutes: u32) {
+    std::thread::spawn(move || {
+        let still_this_one = |app: &AppHandle| {
+            SESSION_GEN.load(Ordering::SeqCst) == generation
+                && app.state::<AppState>().session.lock().unwrap().as_ref().map(|s| s.meeting_id) == Some(meeting_id)
+        };
+        let total = Duration::from_secs(minutes as u64 * 60);
+        let warn_before = Duration::from_secs(5 * 60);
+        let mut waited = Duration::ZERO;
+        if total > warn_before * 2 {
+            std::thread::sleep(total - warn_before);
+            waited = total - warn_before;
+            if !still_this_one(&app) {
+                return;
+            }
+            show_prompt(
+                &app,
+                json!({
+                    "kind": "warning",
+                    "meetingId": meeting_id,
+                    "message": format!("Notes stop in 5 minutes ({} limit). Resume afterwards to keep going.", limit_label(minutes)),
+                }),
+            );
+        }
+        std::thread::sleep(total - waited);
+        if still_this_one(&app) {
+            stop_recording(&app);
+        }
+    });
+}
+
+/// Start notes, or stop them if a meeting is being recorded (tray, shortcut).
+fn toggle_recording(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let recording = app.state::<AppState>().session.lock().unwrap().is_some();
+        if recording {
+            stop_recording(&app);
+        } else {
+            match start_recording(&app, None) {
+                Ok(id) => show_prompt(&app, json!({ "kind": "started", "app": "", "meetingId": id })),
+                Err(e) => show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") })),
+            }
+        }
+    });
+}
+
+/// Keeps wfaster's windows out of screenshots and screen sharing (Windows capture exclusion) when enabled.
+fn apply_capture_protection(app: &AppHandle, hide: bool) {
+    for label in ["main", "prompt", "pill"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.set_content_protected(hide);
+        }
+    }
+}
+
+fn notes_shortcut(key: &str) -> Option<Shortcut> {
+    let (mods, code) = match key {
+        "win+alt+m" => (Modifiers::SUPER | Modifiers::ALT, Code::KeyM),
+        "ctrl+alt+m" => (Modifiers::CONTROL | Modifiers::ALT, Code::KeyM),
+        "ctrl+shift+m" => (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyM),
+        _ => return None,
+    };
+    Some(Shortcut::new(Some(mods), code))
+}
+
+/// (Re)registers the start/stop-notes shortcut. Another app may already own the key combination.
+fn apply_notes_hotkey(app: &AppHandle, key: &str) {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let warning = notes_shortcut(key).and_then(|sc| {
+        gs.register(sc).err().map(|_| {
+            format!("Another app already uses the {} shortcut, so it can't start notes. Pick a different one.", notes_hotkey_label(key))
+        })
+    });
+    *app.state::<AppState>().hotkey_warning.lock().unwrap() = warning;
+}
+
+fn notes_hotkey_label(key: &str) -> String {
+    key.split('+')
+        .map(|p| match p {
+            "win" => "Win".to_string(),
+            "alt" => "Alt".to_string(),
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            other => other.to_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 fn status_changed(app: &AppHandle) {
@@ -196,6 +343,7 @@ struct Status {
     mic_apps: Vec<MicApp>,
     backlog: usize,
     warnings: Vec<String>,
+    hotkey_warning: Option<String>,
     version: String,
 }
 
@@ -209,8 +357,53 @@ fn get_status(app: AppHandle, state: tauri::State<AppState>) -> Status {
         mic_apps: state.mic_apps.lock().unwrap().clone(),
         backlog: state.backlog.load(Ordering::SeqCst),
         warnings: state.warnings.lock().unwrap().clone(),
+        hotkey_warning: state.hotkey_warning.lock().unwrap().clone(),
         version: app.package_info().version.to_string(),
     }
+}
+
+#[tauri::command]
+async fn resume_notes(app: AppHandle, id: i64) -> CmdResult<i64> {
+    let h = app.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || resume_recording(&h, id))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))?;
+    let h = app.clone();
+    let model = app.state::<AppState>().settings.read().unwrap().live_model.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = h.state::<AppState>().engines.ensure_whisper(&model).await {
+            let _ = h.emit("engine-error", format!("{e:#}"));
+        }
+    });
+    Ok(r)
+}
+
+#[tauri::command]
+fn set_user_notes(state: tauri::State<AppState>, id: i64, text: String) -> CmdResult<()> {
+    state.db.set_user_notes(id, &text).map_err(err)
+}
+
+#[tauri::command]
+fn search_meetings(state: tauri::State<AppState>, query: String) -> CmdResult<Vec<i64>> {
+    state.db.search_meetings(query.trim()).map_err(err)
+}
+
+#[tauri::command]
+fn edit_segment(state: tauri::State<AppState>, id: i64, text: String) -> CmdResult<()> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return Err("A transcript line can't be empty. Delete it instead.".into());
+    }
+    state.db.update_segment_text(id, &text).map_err(err)
+}
+
+#[tauri::command]
+fn delete_segment(app: AppHandle, state: tauri::State<AppState>, id: i64) -> CmdResult<()> {
+    let meeting_id = state.db.segment_meeting(id).map_err(err)?.ok_or("Transcript line not found")?;
+    state.db.delete_segment(id).map_err(err)?;
+    let _ = app.emit("segment-removed", json!({ "meetingId": meeting_id, "id": id }));
+    Ok(())
 }
 
 #[tauri::command]
@@ -284,11 +477,11 @@ fn set_homework_done(state: tauri::State<AppState>, id: i64, index: usize, done:
 }
 
 #[tauri::command]
-fn export_markdown(state: tauri::State<AppState>, id: i64) -> CmdResult<String> {
+fn export_markdown(state: tauri::State<AppState>, id: i64, transcript: Option<bool>) -> CmdResult<String> {
     let m = state.db.get_meeting(id).map_err(err)?.ok_or("Meeting not found")?;
     let notes = m.notes.clone().unwrap_or(json!({}));
     let mut md = summarize::to_markdown(&m.title, &notes);
-    let segs = state.db.segments(id, None).map_err(err)?;
+    let segs = if transcript.unwrap_or(true) { state.db.segments(id, None).map_err(err)? } else { Vec::new() };
     if !segs.is_empty() {
         md.push_str("## Transcript\n\n");
         md.push_str(&summarize::format_transcript(&segs));
@@ -312,7 +505,13 @@ fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settin
         r.map_err(err)?;
     }
     dictation::set_hotkey(&settings.dictation_hotkey, settings.dictation_enabled);
+    apply_capture_protection(&app, settings.hide_from_capture);
+    let hotkey_changed = state.settings.read().unwrap().notes_hotkey != settings.notes_hotkey;
+    if hotkey_changed {
+        apply_notes_hotkey(&app, &settings.notes_hotkey);
+    }
     *state.settings.write().unwrap() = settings;
+    let _ = app.emit("status-changed", ());
     dictation::warm_up(&app);
     Ok(())
 }
@@ -410,6 +609,15 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        toggle_recording(app);
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             let handle = app.handle().clone();
             let db = Arc::new(Db::open(&paths::data_dir(&handle).join("wfaster.db"))?);
@@ -431,7 +639,10 @@ pub fn run() {
                 prompt: Mutex::new(None),
                 tray_toggle: Mutex::new(None),
                 warnings: Mutex::new(Vec::new()),
+                hotkey_warning: Mutex::new(None),
             });
+            apply_capture_protection(&handle, settings.hide_from_capture);
+            apply_notes_hotkey(&handle, &settings.notes_hotkey);
             recorder::spawn_live_worker(handle.clone(), live_rx, post_tx);
             recorder::spawn_post_worker(handle.clone(), post_rx);
             build_tray(app)?;
@@ -481,7 +692,12 @@ pub fn run() {
             hide_prompt,
             open_meeting,
             list_dictations,
-            delete_dictation
+            delete_dictation,
+            resume_notes,
+            set_user_notes,
+            search_meetings,
+            edit_segment,
+            delete_segment
         ])
         .build(tauri::generate_context!())
         .expect("error while building wfaster");

@@ -49,6 +49,8 @@ export interface Meeting {
   notes: Notes | null;
   error: string | null;
   hasRefined: boolean;
+  /** "My thoughts": private notepad for this meeting. */
+  userNotes: string;
 }
 
 export interface Segment {
@@ -78,6 +80,7 @@ export interface Status {
   micApps: MicApp[];
   backlog: number;
   warnings: string[];
+  hotkeyWarning: string | null;
   version: string;
 }
 
@@ -99,7 +102,26 @@ export interface Settings {
   dictationHotkey: string;
   dictationCleanup: boolean;
   dictationModel: string;
+  maxRecordingMinutes: number;
+  showLiveTranscript: boolean;
+  hideFromCapture: boolean;
+  notesHotkey: string;
 }
+
+export const NOTES_HOTKEYS: [string, string][] = [
+  ["win+alt+m", "Win + Alt + M"],
+  ["ctrl+alt+m", "Ctrl + Alt + M"],
+  ["ctrl+shift+m", "Ctrl + Shift + M"],
+  ["off", "Off"],
+];
+
+export const MAX_LENGTHS: [number, string][] = [
+  [60, "1 hour"],
+  [120, "2 hours"],
+  [180, "3 hours"],
+  [240, "4 hours"],
+  [0, "No limit"],
+];
 
 export interface Dictation {
   id: number;
@@ -129,6 +151,7 @@ export type PromptPayload =
   | { kind: "detected"; app: string }
   | { kind: "started"; app: string; meetingId: number }
   | { kind: "ready"; meetingId: number; title: string }
+  | { kind: "warning"; meetingId: number; message: string }
   | { kind: "error"; message: string };
 
 export const api = {
@@ -142,7 +165,12 @@ export const api = {
   regenerateNotes: (id: number) => invoke<void>("regenerate_notes", { id }),
   improveTranscript: (id: number) => invoke<void>("improve_transcript", { id }),
   setHomeworkDone: (id: number, index: number, done: boolean) => invoke<void>("set_homework_done", { id, index, done }),
-  exportMarkdown: (id: number) => invoke<string>("export_markdown", { id }),
+  exportMarkdown: (id: number, transcript = true) => invoke<string>("export_markdown", { id, transcript }),
+  resume: (id: number) => invoke<number>("resume_notes", { id }),
+  setUserNotes: (id: number, text: string) => invoke<void>("set_user_notes", { id, text }),
+  search: (query: string) => invoke<number[]>("search_meetings", { query }),
+  editSegment: (id: number, text: string) => invoke<void>("edit_segment", { id, text }),
+  deleteSegment: (id: number) => invoke<void>("delete_segment", { id }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   models: () => invoke<ModelsInfo>("models_info"),

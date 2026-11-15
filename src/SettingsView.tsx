@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
+import { api, HOTKEYS, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
 import { checkForUpdates } from "./updates";
 
 interface Props {
@@ -95,10 +95,24 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       </section>
 
       <section className="card">
-        <h2>Meeting detection</h2>
+        <h2>Notetaker</h2>
         <Toggle k="autoDetect" label="Detect meetings automatically" hint="When Zoom, Teams, Slack, WhatsApp or a browser call starts using your microphone." />
         <Toggle k="autoStart" label="Start notes without asking" hint="Off: a small card asks first. On: notes start right away." />
         <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the meeting app releases the microphone, then writes the notes." />
+        <label className="row">
+          <span>
+            <span className="row-label">Maximum recording length</span>
+            <span className="row-hint">Notes stop automatically at this length, with a warning 5 minutes before. Resume to keep going.</span>
+          </span>
+          <select value={s.maxRecordingMinutes} onChange={(e) => update({ maxRecordingMinutes: Number(e.target.value) })}>
+            {!MAX_LENGTHS.some(([v]) => v === s.maxRecordingMinutes) && <option value={s.maxRecordingMinutes}>{s.maxRecordingMinutes} min</option>}
+            {MAX_LENGTHS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+        <Select k="notesHotkey" label="Start / stop notes shortcut" options={NOTES_HOTKEYS} hint="Works from any app, even when wfaster is in the tray." />
+        {status?.hotkeyWarning && <div className="warn">{status.hotkeyWarning}</div>}
+        <Toggle k="showLiveTranscript" label="Show live transcript" hint="See the words appear while the meeting is recorded. Off: the transcript is still written, just not shown until the end." />
+        <Toggle k="hideFromCapture" label="Hide wfaster from screen sharing" hint="wfaster's windows won't appear in screenshots, recordings or when you share your screen. Always tell people before you record them." />
         <Toggle k="launchAtLogin" label="Start wfaster when Windows starts" hint="Runs quietly in the tray so no meeting is missed." />
         <div className="row">
           <span className="row-label">Using the microphone now</span>

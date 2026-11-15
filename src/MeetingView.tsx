@@ -1,31 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type MeetingDetail, type Segment } from "./api";
 
 interface Props {
   id: number;
+  /** This meeting is being recorded right now. */
   recording: boolean;
+  /** Some other meeting is being recorded (Resume is not possible). */
+  otherRecording: boolean;
+  /** Settings > Show live transcript. */
+  showLive: boolean;
   onDeleted: () => void;
   onToast: (msg: string) => void;
 }
 
-const BUSY = ["transcribing", "summarizing", "refining"];
+type Tab = "thoughts" | "transcript" | "summary";
 
-export default function MeetingView({ id, recording, onDeleted, onToast }: Props) {
+const BUSY = ["transcribing", "summarizing", "refining"];
+const who = (s: Segment) => (s.speaker === "me" ? "You" : "Others");
+
+/** Consecutive lines from the same speaker, shown as one block like a chat. */
+function groupSegments(segs: Segment[]) {
+  const groups: { speaker: Segment["speaker"]; startMs: number; items: Segment[] }[] = [];
+  for (const s of segs) {
+    const last = groups[groups.length - 1];
+    const prev = last?.items[last.items.length - 1];
+    if (last && last.speaker === s.speaker && prev && s.startMs - prev.endMs < 30_000) last.items.push(s);
+    else groups.push({ speaker: s.speaker, startMs: s.startMs, items: [s] });
+  }
+  return groups;
+}
+
+function highlight(text: string, q: string): ReactNode {
+  if (!q) return text;
+  const parts = text.split(new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi"));
+  return parts.map((p, i) => (p.toLowerCase() === q.toLowerCase() ? <mark key={i}>{p}</mark> : p));
+}
+
+export default function MeetingView({ id, recording, otherRecording, showLive, onDeleted, onToast }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
-  const [tab, setTab] = useState<"notes" | "transcript">(recording ? "transcript" : "notes");
+  const [tab, setTab] = useState<Tab>(recording ? (showLive ? "transcript" : "thoughts") : "summary");
   const [pass, setPass] = useState<"live" | "refined" | undefined>(undefined);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
   const [title, setTitle] = useState("");
+  const [thoughts, setThoughts] = useState("");
+  const [thoughtsState, setThoughtsState] = useState<"saved" | "saving" | "idle">("idle");
+  const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [editSeg, setEditSeg] = useState<{ id: number; text: string } | null>(null);
   const [now, setNow] = useState(Date.now());
   const listRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const thoughtsLoaded = useRef(false);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const load = useCallback(async () => {
     try {
       const d = await api.meeting(id, pass);
       setDetail(d);
       setTitle(d.meeting.title);
+      if (!thoughtsLoaded.current) {
+        thoughtsLoaded.current = true;
+        setThoughts(d.meeting.userNotes ?? "");
+      }
     } catch (e) {
       onToast(String(e));
     }
@@ -52,24 +89,68 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
     };
   }, [id, pass, load]);
 
-  // Switch to the notes once they are ready.
+  // Save "My thoughts" shortly after typing stops, and on leaving the meeting.
+  const flushThoughts = useCallback(
+    async (text: string) => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      setThoughtsState("saving");
+      try {
+        await api.setUserNotes(id, text);
+        setThoughtsState("saved");
+      } catch (e) {
+        onToast(String(e));
+        setThoughtsState("idle");
+      }
+    },
+    [id, onToast],
+  );
+  const latestThoughts = useRef(thoughts);
+  latestThoughts.current = thoughts;
+  useEffect(
+    () => () => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        api.setUserNotes(id, latestThoughts.current).catch(() => {});
+      }
+    },
+    [id],
+  );
+  const onThoughts = (text: string) => {
+    setThoughts(text);
+    setThoughtsState("idle");
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => flushThoughts(text), 700);
+  };
+
+  // Show the summary once it is ready (unless the user is reading the transcript or typing thoughts).
   const status = detail?.meeting.status;
   useEffect(() => {
-    if (status === "done" && !recording) setTab((t) => (t === "transcript" && detail?.meeting.notes ? t : "notes"));
+    if (status === "done" && !recording) setTab((t) => (t === "transcript" || t === "thoughts" ? t : "summary"));
     if (status !== "refining") setProgress(null);
-  }, [status]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (recording) setTab((t) => (t === "summary" ? (showLive ? "transcript" : "thoughts") : t));
+  }, [status, recording]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keep the live transcript scrolled to the bottom unless the user scrolled up.
   useEffect(() => {
     const el = listRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [detail?.segments.length, tab]);
+    if (el && stick.current && !query) el.scrollTop = el.scrollHeight;
+  }, [detail?.segments.length, tab, query]);
+
+  const segments = detail?.segments ?? [];
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? segments.filter((s) => s.text.toLowerCase().includes(q)) : segments;
+  }, [segments, query]);
+  const groups = useMemo(() => groupSegments(visible), [visible]);
 
   if (!detail) return <div className="loading">Loading…</div>;
   const m = detail.meeting;
   const notes = m.notes;
   const end = m.endedAt ?? (m.status === "recording" ? now : m.startedAt);
   const busy = BUSY.includes(m.status);
+  const speakers = new Set(segments.map(who));
+  const lengthMs = Math.max(end - m.startedAt, segments.reduce((mx, s) => Math.max(mx, s.endMs), 0));
 
   const act = async (fn: () => Promise<unknown>, ok?: string) => {
     try {
@@ -81,25 +162,42 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
     }
   };
 
-  const copy = async () => {
-    const md = await api.exportMarkdown(id);
-    await navigator.clipboard.writeText(md);
-    onToast("Notes and transcript copied as Markdown.");
+  const copyText = async (text: string, ok: string) => {
+    await navigator.clipboard.writeText(text);
+    onToast(ok);
   };
+  const transcriptText = () => segments.map((s) => `[${fmtClock(s.startMs)}] ${who(s)}: ${s.text}`).join("\n");
 
   const saveTitle = async () => {
-    setEditing(false);
+    setEditingTitle(false);
     if (title.trim() && title.trim() !== m.title) await act(() => api.rename(id, title.trim()));
   };
+
+  const saveSegment = async () => {
+    if (!editSeg) return;
+    const { id: segId, text } = editSeg;
+    setEditSeg(null);
+    try {
+      await api.editSegment(segId, text);
+      setDetail((d) => (d ? { ...d, segments: d.segments.map((s) => (s.id === segId ? { ...s, text: text.trim() } : s)) } : d));
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const summaryWords = notes
+    ? [notes.summary, ...notes.keyPoints, ...notes.decisions, ...notes.questions, ...notes.homework.map((h) => h.task)].join(" ").split(/\s+/).length
+    : 0;
+  const readMin = Math.max(1, Math.round(summaryWords / 200));
 
   return (
     <div className="meeting">
       <header className="m-head">
         <div className="m-title-row">
-          {editing ? (
+          {editingTitle ? (
             <input className="title-input" value={title} autoFocus onChange={(e) => setTitle(e.target.value)} onBlur={saveTitle} onKeyDown={(e) => e.key === "Enter" && saveTitle()} />
           ) : (
-            <h1 onDoubleClick={() => setEditing(true)} title="Double-click to rename">{m.title}</h1>
+            <h1 onDoubleClick={() => setEditingTitle(true)} title="Double-click to rename">{m.title}</h1>
           )}
           <span className={`status status-${m.status}`}>
             {m.status === "recording" && <span className="rec-dot small" />}
@@ -110,22 +208,29 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
         </div>
         <div className="m-meta">
           {new Date(m.startedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} · {timeLabel(m.startedAt)} ·{" "}
-          {m.status === "recording" ? fmtClock(end - m.startedAt) : fmtDuration(end - m.startedAt)}
+          {m.status === "recording" ? fmtClock(end - m.startedAt) : fmtDuration(lengthMs)}
           {m.app && ` · ${m.app}`}
         </div>
         <div className="m-actions">
-          {recording && (
+          {recording ? (
             <button className="danger" onClick={() => act(() => api.stop())}>Stop notes</button>
-          )}
-          {!recording && (
+          ) : (
             <>
-              <button onClick={copy} disabled={!notes && detail.segments.length === 0}>Copy</button>
-              <button onClick={() => act(() => api.regenerateNotes(id), "Writing new notes…")} disabled={busy || detail.segments.length === 0}>Rewrite notes</button>
+              <button
+                className="resume"
+                onClick={() => act(() => api.resume(id), "Recording resumed. New speech is added to this meeting.")}
+                disabled={busy || otherRecording}
+                title={otherRecording ? "Stop the meeting that is being recorded first" : "Keep recording into this meeting"}
+              >
+                <span className="rec-dot small" /> Resume
+              </button>
+              <button onClick={() => act(() => api.regenerateNotes(id), "Writing new notes…")} disabled={busy || segments.length === 0}>Rewrite notes</button>
               {detail.hasAudio && (
                 <button onClick={() => act(() => api.improveTranscript(id), "Improving the transcript with the accurate model. This can take a while.")} disabled={busy} title="Re-transcribe the recording with the more accurate model, then rewrite the notes">
                   Improve transcript
                 </button>
               )}
+              <button onClick={async () => copyText(await api.exportMarkdown(id), "Notes and transcript copied as Markdown.")} disabled={!notes && segments.length === 0}>Copy all</button>
               <button
                 className="ghost danger-text"
                 onClick={() => {
@@ -138,12 +243,16 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
           )}
         </div>
         {m.status === "error" && m.error && <div className="callout error">{m.error}</div>}
+        {m.status === "stopped" && m.error && <div className="callout">{m.error}</div>}
       </header>
 
       <div className="tabs" role="tablist">
-        <button role="tab" aria-selected={tab === "notes"} className={tab === "notes" ? "active" : ""} onClick={() => setTab("notes")}>Notes</button>
+        <button role="tab" aria-selected={tab === "thoughts"} className={tab === "thoughts" ? "active" : ""} onClick={() => setTab("thoughts")}>My thoughts</button>
         <button role="tab" aria-selected={tab === "transcript"} className={tab === "transcript" ? "active" : ""} onClick={() => setTab("transcript")}>
-          Transcript <span className="count">{detail.segments.length}</span>
+          Transcript <span className="count">{segments.length}</span>
+        </button>
+        <button role="tab" aria-selected={tab === "summary"} className={tab === "summary" ? "active" : ""} onClick={() => setTab("summary")}>
+          <span className="sparkle" aria-hidden>✦</span> Summary
         </button>
         {tab === "transcript" && m.hasRefined && (
           <div className="pass-toggle">
@@ -153,23 +262,119 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
         )}
       </div>
 
-      {tab === "notes" ? (
+      {tab === "thoughts" && (
+        <div className="thoughts">
+          {notes && !recording && (
+            <p className="thoughts-ready">
+              Your summary is ready. <button className="link" onClick={() => setTab("summary")}>Check it out →</button>
+            </p>
+          )}
+          <textarea
+            className="thoughts-input"
+            value={thoughts}
+            placeholder={recording ? "Type your own notes while the meeting runs…" : "Your own notes about this meeting…"}
+            onChange={(e) => onThoughts(e.target.value)}
+            onBlur={() => saveTimer.current && flushThoughts(thoughts)}
+          />
+          <p className="fineprint">
+            Private to you and not included when you copy the summary. The local AI uses them as hints when it writes the notes.
+            {thoughtsState === "saving" && " Saving…"}
+            {thoughtsState === "saved" && " Saved."}
+          </p>
+        </div>
+      )}
+
+      {tab === "transcript" && (
+        <div className="transcript-pane">
+          <div className="pane-bar">
+            <span className="pane-label">
+              {speakers.size === 0 ? "No speakers yet" : [...speakers].join(" + ")} · {fmtClock(lengthMs)}
+            </span>
+            {searching ? (
+              <input className="pane-search" autoFocus placeholder="Search transcript" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && (setQuery(""), setSearching(false))} />
+            ) : null}
+            <button className="icon-btn" title="Search transcript" aria-pressed={searching} onClick={() => { setSearching((s) => !s); setQuery(""); }}>⌕</button>
+            <button className="icon-btn" title="Copy transcript" disabled={segments.length === 0} onClick={() => copyText(transcriptText(), "Transcript copied.")}>⧉</button>
+          </div>
+          <div
+            className="transcript scroll"
+            ref={listRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+            }}
+          >
+            {recording && !showLive ? (
+              <div className="placeholder"><p>The live transcript is hidden (Settings › Notetaker). It is still being written and will be here after the meeting.</p></div>
+            ) : segments.length === 0 ? (
+              <div className="placeholder"><p>{m.status === "recording" ? "Listening… the transcript appears a few seconds after someone speaks." : "No speech was captured."}</p></div>
+            ) : visible.length === 0 ? (
+              <div className="placeholder"><p>No lines match “{query}”.</p></div>
+            ) : (
+              groups.map((g) => (
+                <div key={g.items[0].id} className={`turn turn-${g.speaker}`}>
+                  <div className="turn-head">
+                    <span className="turn-who">{g.speaker === "me" ? "You" : "Others"}</span>
+                    <span className="turn-time">{fmtClock(g.startMs)}</span>
+                  </div>
+                  {g.items.map((s) =>
+                    editSeg?.id === s.id ? (
+                      <div key={s.id} className="bubble editing">
+                        <textarea
+                          autoFocus
+                          value={editSeg.text}
+                          onChange={(e) => setEditSeg({ id: s.id, text: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); saveSegment(); }
+                            if (e.key === "Escape") setEditSeg(null);
+                          }}
+                        />
+                        <div className="bubble-edit-actions">
+                          <button className="primary" onClick={saveSegment}>Save</button>
+                          <button onClick={() => setEditSeg(null)}>Cancel</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div key={s.id} className="bubble">
+                        <p>{highlight(s.text, query.trim())}</p>
+                        {!recording && (
+                          <span className="bubble-actions">
+                            <button title="Edit this line" onClick={() => setEditSeg({ id: s.id, text: s.text })}>Edit</button>
+                            <button title="Delete this line" onClick={() => act(() => api.deleteSegment(s.id))}>Delete</button>
+                          </span>
+                        )}
+                      </div>
+                    ),
+                  )}
+                </div>
+              ))
+            )}
+            {m.status === "recording" && showLive && segments.length > 0 && <div className="listening"><span className="pulse" /> Listening</div>}
+          </div>
+        </div>
+      )}
+
+      {tab === "summary" && (
         <div className="notes scroll">
           {!notes ? (
             <div className="placeholder">
               {m.status === "recording" ? (
-                <p>Notes are written when the meeting ends. Switch to <b>Transcript</b> to follow along live.</p>
+                <p>The summary is written when the meeting ends. Use <b>My thoughts</b> to jot down what matters to you.</p>
               ) : busy ? (
                 <p><span className="spinner" /> {m.status === "summarizing" ? "The local AI is reading the transcript and writing your notes…" : `${STATUS_TEXT[m.status]}…`}</p>
               ) : (
-                <p>No notes yet. {detail.segments.length > 0 && <button className="link" onClick={() => act(() => api.regenerateNotes(id))}>Write notes</button>}</p>
+                <p>No notes yet. {segments.length > 0 && <button className="link" onClick={() => act(() => api.regenerateNotes(id))}>Write notes</button>}</p>
               )}
             </div>
           ) : (
             <>
+              <div className="pane-bar">
+                <span className="pane-label">{readMin} min read</span>
+                <button className="icon-btn" title="Copy summary" onClick={async () => copyText(await api.exportMarkdown(id, false), "Summary copied as Markdown.")}>⧉</button>
+              </div>
               {busy && <div className="callout subtle"><span className="spinner" /> Updating notes…</div>}
               <section>
-                <h2>Summary</h2>
+                <h2>Overview</h2>
                 <p className="summary">{notes.summary}</p>
               </section>
               {notes.keyPoints.length > 0 && (
@@ -216,30 +421,6 @@ export default function MeetingView({ id, recording, onDeleted, onToast }: Props
               </p>
             </>
           )}
-        </div>
-      ) : (
-        <div
-          className="transcript scroll"
-          ref={listRef}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-          }}
-        >
-          {detail.segments.length === 0 ? (
-            <div className="placeholder">
-              <p>{m.status === "recording" ? "Listening… the transcript appears a few seconds after someone speaks." : "No speech was captured."}</p>
-            </div>
-          ) : (
-            detail.segments.map((s) => (
-              <div key={s.id} className={`seg seg-${s.speaker}`}>
-                <span className="seg-time">{fmtClock(s.startMs)}</span>
-                <span className="seg-who">{s.speaker === "me" ? "You" : "Others"}</span>
-                <p className="seg-text">{s.text}</p>
-              </div>
-            ))
-          )}
-          {m.status === "recording" && detail.segments.length > 0 && <div className="listening"><span className="pulse" /> Listening</div>}
         </div>
       )}
     </div>

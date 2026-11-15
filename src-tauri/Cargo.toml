@@ -44,6 +44,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
 winreg = "0.56"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tauri-plugin-global-shortcut = "2"
 
 [profile.release]
 codegen-units = 1
