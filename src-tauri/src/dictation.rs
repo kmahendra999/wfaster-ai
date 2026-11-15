@@ -23,6 +23,8 @@ enum Ev {
     Up,
     Space,
     Esc,
+    /// The start/stop-notes shortcut (e.g. Win + Alt + M) was pressed.
+    Notes,
 }
 
 static TX: OnceLock<Mutex<mpsc::Sender<Ev>>> = OnceLock::new();
@@ -38,6 +40,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static PROCESSING: AtomicBool = AtomicBool::new(false);
 static WIN_USED: AtomicBool = AtomicBool::new(false);
+/// Start/stop-notes shortcut: 0 = off, 1 = Win+Alt+M, 2 = Ctrl+Alt+M, 3 = Ctrl+Shift+M.
+static NOTES_KEY: AtomicU8 = AtomicU8::new(1);
+/// M is held as part of the notes shortcut (ignore auto-repeat, swallow the key-up).
+static NOTES_M_HELD: AtomicBool = AtomicBool::new(false);
+/// Win was part of a notes shortcut press; releasing it must not open the Start menu.
+static NOTES_WIN_USED: AtomicBool = AtomicBool::new(false);
 const INJECT_MARK: usize = 0x5746_4153;
 const MAX_SECONDS: usize = 600;
 
@@ -54,6 +62,52 @@ pub fn set_hotkey(name: &str, enabled: bool) {
     };
     HOTKEY.store(code, Ordering::SeqCst);
     ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// The notes shortcut is read by the same low-level keyboard hook as dictation, not RegisterHotKey: Windows
+/// reserves Win + Alt + M for the Xbox Game Bar, so registering it fails on most PCs.
+pub fn set_notes_hotkey(name: &str) {
+    let code = match name {
+        "win+alt+m" => 1,
+        "ctrl+alt+m" => 2,
+        "ctrl+shift+m" => 3,
+        _ => 0,
+    };
+    NOTES_KEY.store(code, Ordering::SeqCst);
+}
+
+/// Pure shortcut match, kept separate from the hook so it can be tested.
+fn notes_combo(mode: u8, win: bool, alt: bool, ctrl: bool, shift: bool) -> bool {
+    match mode {
+        1 => win && alt && !ctrl && !shift,
+        2 => ctrl && alt && !win && !shift,
+        3 => ctrl && shift && !win && !alt,
+        _ => false,
+    }
+}
+
+/// Returns true to swallow the key. Fires once per press of the notes shortcut.
+fn handle_notes_key(vk: u32, msg: u32) -> bool {
+    let mode = NOTES_KEY.load(Ordering::SeqCst);
+    if mode == 0 || vk != b'M' as u32 {
+        return false;
+    }
+    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if !down {
+        return NOTES_M_HELD.swap(false, Ordering::SeqCst);
+    }
+    let held = |k: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(k as i32) as u16) & 0x8000 != 0 };
+    let win = held(VK_LWIN) || held(VK_RWIN);
+    if !notes_combo(mode, win, held(VK_MENU), held(VK_CONTROL), held(VK_SHIFT)) {
+        return false;
+    }
+    if !NOTES_M_HELD.swap(true, Ordering::SeqCst) {
+        send(Ev::Notes);
+    }
+    if win {
+        NOTES_WIN_USED.store(true, Ordering::SeqCst);
+    }
+    true
 }
 
 fn send(ev: Ev) {
@@ -118,7 +172,17 @@ fn handle_key(vk: u32, msg: u32) -> bool {
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if kb.flags & LLKHF_INJECTED == 0 && handle_key(kb.vkCode, wparam as u32) {
+        let msg = wparam as u32;
+        // The notes shortcut also accepts simulated presses (macro tools, tests) except wfaster's own keystrokes.
+        if kb.dwExtraInfo != INJECT_MARK && handle_notes_key(kb.vkCode, msg) {
+            return 1;
+        }
+        let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if up && (kb.vkCode == VK_LWIN as u32 || kb.vkCode == VK_RWIN as u32) && NOTES_WIN_USED.swap(false, Ordering::SeqCst) {
+            // The M was swallowed, so Windows saw a lone Win press: a dummy key keeps the Start menu closed.
+            send_keys(&[key(0xE8, false), key(0xE8, true)]);
+        }
+        if kb.flags & LLKHF_INJECTED == 0 && handle_key(kb.vkCode, msg) {
             return 1;
         }
     }
@@ -370,6 +434,7 @@ pub fn spawn(app: AppHandle) {
             let mut ignore_up = false;
             while let Ok(ev) = rx.recv() {
                 match ev {
+                    Ev::Notes => crate::toggle_recording(&app),
                     Ev::Down => {
                         if rec.as_ref().is_some_and(|r| r.hands_free) {
                             ignore_up = true;
@@ -433,7 +498,22 @@ pub fn warm_up(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::accept_cleanup;
+    use super::{accept_cleanup, notes_combo};
+
+    #[test]
+    fn notes_shortcut_needs_exactly_its_modifiers() {
+        // Win + Alt + M
+        assert!(notes_combo(1, true, true, false, false));
+        assert!(!notes_combo(1, true, false, false, false), "Win + M alone minimises windows; not ours");
+        assert!(!notes_combo(1, true, true, true, false), "Ctrl + Win + Alt + M is a different shortcut");
+        // Ctrl + Alt + M and Ctrl + Shift + M
+        assert!(notes_combo(2, false, true, true, false));
+        assert!(!notes_combo(2, true, true, true, false));
+        assert!(notes_combo(3, false, false, true, true));
+        assert!(!notes_combo(3, false, true, true, true));
+        // Off
+        assert!(!notes_combo(0, true, true, false, false));
+    }
 
     #[test]
     fn rejects_answers_and_truncations() {

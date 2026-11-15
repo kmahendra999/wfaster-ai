@@ -19,7 +19,6 @@ use settings::Settings;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WindowEvent, Wry};
@@ -190,7 +189,7 @@ fn spawn_length_limit(app: AppHandle, meeting_id: i64, generation: u64, minutes:
 }
 
 /// Start notes, or stop them if a meeting is being recorded (tray, shortcut).
-fn toggle_recording(app: &AppHandle) {
+pub(crate) fn toggle_recording(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let recording = app.state::<AppState>().session.lock().unwrap().is_some();
@@ -214,39 +213,11 @@ fn apply_capture_protection(app: &AppHandle, hide: bool) {
     }
 }
 
-fn notes_shortcut(key: &str) -> Option<Shortcut> {
-    let (mods, code) = match key {
-        "win+alt+m" => (Modifiers::SUPER | Modifiers::ALT, Code::KeyM),
-        "ctrl+alt+m" => (Modifiers::CONTROL | Modifiers::ALT, Code::KeyM),
-        "ctrl+shift+m" => (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyM),
-        _ => return None,
-    };
-    Some(Shortcut::new(Some(mods), code))
-}
-
-/// (Re)registers the start/stop-notes shortcut. Another app may already own the key combination.
+/// Sets the start/stop-notes shortcut. It is read by the keyboard hook in `dictation.rs` (RegisterHotKey can't
+/// be used: Windows reserves Win + Alt + M for the Xbox Game Bar).
 fn apply_notes_hotkey(app: &AppHandle, key: &str) {
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    let warning = notes_shortcut(key).and_then(|sc| {
-        gs.register(sc).err().map(|_| {
-            format!("Another app already uses the {} shortcut, so it can't start notes. Pick a different one.", notes_hotkey_label(key))
-        })
-    });
-    *app.state::<AppState>().hotkey_warning.lock().unwrap() = warning;
-}
-
-fn notes_hotkey_label(key: &str) -> String {
-    key.split('+')
-        .map(|p| match p {
-            "win" => "Win".to_string(),
-            "alt" => "Alt".to_string(),
-            "ctrl" => "Ctrl".to_string(),
-            "shift" => "Shift".to_string(),
-            other => other.to_uppercase(),
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
+    dictation::set_notes_hotkey(key);
+    *app.state::<AppState>().hotkey_warning.lock().unwrap() = None;
 }
 
 fn status_changed(app: &AppHandle) {
@@ -506,10 +477,7 @@ fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settin
     }
     dictation::set_hotkey(&settings.dictation_hotkey, settings.dictation_enabled);
     apply_capture_protection(&app, settings.hide_from_capture);
-    let hotkey_changed = state.settings.read().unwrap().notes_hotkey != settings.notes_hotkey;
-    if hotkey_changed {
-        apply_notes_hotkey(&app, &settings.notes_hotkey);
-    }
+    apply_notes_hotkey(&app, &settings.notes_hotkey);
     *state.settings.write().unwrap() = settings;
     let _ = app.emit("status-changed", ());
     dictation::warm_up(&app);
@@ -609,15 +577,6 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        toggle_recording(app);
-                    }
-                })
-                .build(),
-        )
         .setup(|app| {
             let handle = app.handle().clone();
             let db = Arc::new(Db::open(&paths::data_dir(&handle).join("wfaster.db"))?);
