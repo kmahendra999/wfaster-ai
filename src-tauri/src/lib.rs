@@ -1,0 +1,494 @@
+//! wfaster — offline meeting notetaker for Windows.
+mod audio;
+mod db;
+mod detector;
+mod dictation;
+mod engines;
+mod paths;
+mod recorder;
+mod settings;
+mod summarize;
+
+use db::{Db, Meeting, Segment};
+use detector::MicApp;
+use engines::Engines;
+use recorder::{LiveJob, PostJob, Session};
+use serde::Serialize;
+use serde_json::{json, Value};
+use settings::Settings;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WindowEvent, Wry};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub engines: Arc<Engines>,
+    pub settings: RwLock<Settings>,
+    pub session: Mutex<Option<Session>>,
+    pub live_tx: UnboundedSender<LiveJob>,
+    pub post_tx: UnboundedSender<PostJob>,
+    pub backlog: Arc<AtomicUsize>,
+    pub mic_apps: Mutex<Vec<MicApp>>,
+    prompt: Mutex<Option<Value>>,
+    tray_toggle: Mutex<Option<MenuItem<Wry>>>,
+    warnings: Mutex<Vec<String>>,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ---------------------------------------------------------------- recording control
+
+pub fn start_recording(app: &AppHandle, source_app: Option<String>) -> anyhow::Result<i64> {
+    let state = app.state::<AppState>();
+    let mut session = state.session.lock().unwrap();
+    if let Some(s) = session.as_ref() {
+        return Ok(s.meeting_id);
+    }
+    let settings = state.settings.read().unwrap().clone();
+    if paths::find_model(app, &settings.live_model).is_none() {
+        anyhow::bail!(
+            "The speech model \"{}\" is missing. Open Settings > Models to add it.",
+            settings.live_model
+        );
+    }
+    let started_at = chrono::Utc::now().timestamp_millis();
+    let title = match &source_app {
+        Some(a) => format!("{a} meeting"),
+        None => "Meeting notes".to_string(),
+    };
+    let id = state.db.create_meeting(&title, source_app.as_deref(), started_at)?;
+    match Session::start(app, id, started_at, source_app, settings.capture_system_audio, settings.keep_audio) {
+        Ok((s, warnings)) => {
+            *session = Some(s);
+            *state.warnings.lock().unwrap() = warnings;
+        }
+        Err(e) => {
+            let _ = state.db.set_status(id, "error", Some(&format!("{e:#}")));
+            return Err(e);
+        }
+    }
+    drop(session);
+    // Make sure the speech engine is warm.
+    let h = app.clone();
+    let model = settings.live_model.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = h.state::<AppState>().engines.ensure_whisper(&model).await {
+            let _ = h.emit("engine-error", format!("{e:#}"));
+        }
+    });
+    status_changed(app);
+    let _ = app.emit("meeting-updated", json!({ "id": id }));
+    Ok(id)
+}
+
+/// Stops the current recording (if any). Transcription of the tail and the notes continue in the background.
+pub fn stop_recording(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(session) = state.session.lock().unwrap().take() else { return };
+    let id = session.meeting_id;
+    let _ = state.db.set_ended(id, chrono::Utc::now().timestamp_millis());
+    let _ = state.db.set_status(id, "transcribing", None);
+    session.stop();
+    state.warnings.lock().unwrap().clear();
+    status_changed(app);
+    let _ = app.emit("meeting-updated", json!({ "id": id }));
+}
+
+fn status_changed(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let recording = state.session.lock().unwrap().is_some();
+    if let Some(item) = state.tray_toggle.lock().unwrap().as_ref() {
+        let _ = item.set_text(if recording { "Stop notes" } else { "Start notes" });
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(if recording { "wfaster — taking notes" } else { "wfaster" }));
+    }
+    let _ = app.emit("status-changed", ());
+}
+
+// ---------------------------------------------------------------- windows
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Small always-on-top card in the bottom-right corner ("Meeting detected in Zoom — Take notes?").
+pub fn show_prompt(app: &AppHandle, payload: Value) {
+    let state = app.state::<AppState>();
+    *state.prompt.lock().unwrap() = Some(payload.clone());
+    if let Some(w) = app.get_webview_window("prompt") {
+        if let Ok(Some(m)) = w.primary_monitor() {
+            let area = m.work_area();
+            let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new(400, 150));
+            let margin = (16.0 * m.scale_factor()) as i32;
+            let x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
+            let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
+            let _ = w.set_position(PhysicalPosition::new(x, y));
+        }
+        let _ = w.show();
+    }
+    let _ = app.emit_to("prompt", "prompt", payload);
+}
+
+pub fn notify_notes_ready(app: &AppHandle, id: i64) {
+    let state = app.state::<AppState>();
+    let title = state.db.get_meeting(id).ok().flatten().map(|m| m.title).unwrap_or_default();
+    show_prompt(app, json!({ "kind": "ready", "meetingId": id, "title": title }));
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open wfaster", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "Start notes", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &toggle, &quit])?;
+    *app.state::<AppState>().tray_toggle.lock().unwrap() = Some(toggle);
+    TrayIconBuilder::with_id("main")
+        .icon(app.default_window_icon().expect("icon").clone())
+        .tooltip("wfaster")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main(app),
+            "toggle" => {
+                let recording = app.state::<AppState>().session.lock().unwrap().is_some();
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    if recording {
+                        stop_recording(&app);
+                    } else if let Err(e) = start_recording(&app, None) {
+                        show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") }));
+                    }
+                });
+            }
+            "quit" => {
+                stop_recording(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- commands
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    recording: Option<Value>,
+    mic_apps: Vec<MicApp>,
+    backlog: usize,
+    warnings: Vec<String>,
+    version: String,
+}
+
+#[tauri::command]
+fn get_status(app: AppHandle, state: tauri::State<AppState>) -> Status {
+    let recording = state.session.lock().unwrap().as_ref().map(|s| {
+        json!({ "meetingId": s.meeting_id, "startedAt": s.started_at, "app": s.source_app })
+    });
+    Status {
+        recording,
+        mic_apps: state.mic_apps.lock().unwrap().clone(),
+        backlog: state.backlog.load(Ordering::SeqCst),
+        warnings: state.warnings.lock().unwrap().clone(),
+        version: app.package_info().version.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn start_notes(app: AppHandle, app_name: Option<String>) -> CmdResult<i64> {
+    tauri::async_runtime::spawn_blocking(move || start_recording(&app, app_name))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn stop_notes(app: AppHandle) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || stop_recording(&app)).await.map_err(err)
+}
+
+#[tauri::command]
+fn list_meetings(state: tauri::State<AppState>) -> CmdResult<Vec<Meeting>> {
+    state.db.list_meetings().map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MeetingDetail {
+    meeting: Meeting,
+    segments: Vec<Segment>,
+    has_audio: bool,
+}
+
+#[tauri::command]
+fn get_meeting(app: AppHandle, state: tauri::State<AppState>, id: i64, pass: Option<String>) -> CmdResult<MeetingDetail> {
+    let meeting = state.db.get_meeting(id).map_err(err)?.ok_or("Meeting not found")?;
+    let segments = state.db.segments(id, pass.as_deref()).map_err(err)?;
+    let has_audio = [audio::Track::Me, audio::Track::Others].iter().any(|t| recorder::wav_path(&app, id, *t).is_file());
+    Ok(MeetingDetail { meeting, segments, has_audio })
+}
+
+#[tauri::command]
+fn delete_meeting(app: AppHandle, state: tauri::State<AppState>, id: i64) -> CmdResult<()> {
+    if state.session.lock().unwrap().as_ref().map(|s| s.meeting_id) == Some(id) {
+        return Err("Stop the recording before deleting it.".into());
+    }
+    state.db.delete_meeting(id).map_err(err)?;
+    for t in [audio::Track::Me, audio::Track::Others] {
+        let _ = std::fs::remove_file(recorder::wav_path(&app, id, t));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_meeting(state: tauri::State<AppState>, id: i64, title: String) -> CmdResult<()> {
+    state.db.rename(id, title.trim()).map_err(err)
+}
+
+#[tauri::command]
+fn regenerate_notes(state: tauri::State<AppState>, id: i64) -> CmdResult<()> {
+    state.post_tx.send(PostJob::Notes { meeting_id: id }).map_err(err)
+}
+
+#[tauri::command]
+fn improve_transcript(state: tauri::State<AppState>, id: i64) -> CmdResult<()> {
+    state.post_tx.send(PostJob::Refine { meeting_id: id }).map_err(err)
+}
+
+#[tauri::command]
+fn set_homework_done(state: tauri::State<AppState>, id: i64, index: usize, done: bool) -> CmdResult<()> {
+    let m = state.db.get_meeting(id).map_err(err)?.ok_or("Meeting not found")?;
+    let mut notes = m.notes.ok_or("No notes yet")?;
+    let item = notes.get_mut("homework").and_then(|h| h.get_mut(index)).ok_or("No such item")?;
+    item["done"] = json!(done);
+    state.db.set_notes(id, &notes).map_err(err)
+}
+
+#[tauri::command]
+fn export_markdown(state: tauri::State<AppState>, id: i64) -> CmdResult<String> {
+    let m = state.db.get_meeting(id).map_err(err)?.ok_or("Meeting not found")?;
+    let notes = m.notes.clone().unwrap_or(json!({}));
+    let mut md = summarize::to_markdown(&m.title, &notes);
+    let segs = state.db.segments(id, None).map_err(err)?;
+    if !segs.is_empty() {
+        md.push_str("## Transcript\n\n");
+        md.push_str(&summarize::format_transcript(&segs));
+        md.push('\n');
+    }
+    Ok(md)
+}
+
+#[tauri::command]
+fn get_settings(state: tauri::State<AppState>) -> Settings {
+    state.settings.read().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settings) -> CmdResult<()> {
+    state.db.set_kv("settings", &serde_json::to_string(&settings).map_err(err)?).map_err(err)?;
+    let autolaunch = app.autolaunch();
+    let enabled = autolaunch.is_enabled().unwrap_or(false);
+    if settings.launch_at_login != enabled {
+        let r = if settings.launch_at_login { autolaunch.enable() } else { autolaunch.disable() };
+        r.map_err(err)?;
+    }
+    dictation::set_hotkey(&settings.dictation_hotkey, settings.dictation_enabled);
+    *state.settings.write().unwrap() = settings;
+    dictation::warm_up(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_dictations(state: tauri::State<AppState>) -> CmdResult<Vec<db::Dictation>> {
+    state.db.list_dictations(200).map_err(err)
+}
+
+#[tauri::command]
+fn delete_dictation(state: tauri::State<AppState>, id: i64) -> CmdResult<()> {
+    state.db.delete_dictation(id).map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsInfo {
+    folder: String,
+    files: Vec<Value>,
+    required: Vec<Value>,
+}
+
+#[tauri::command]
+fn models_info(app: AppHandle, state: tauri::State<AppState>) -> ModelsInfo {
+    let s = state.settings.read().unwrap().clone();
+    let files = paths::list_models(&app).into_iter().map(|(n, size)| json!({ "name": n, "size": size })).collect();
+    let req = |name: &str, purpose: &str| json!({ "name": name, "purpose": purpose, "present": paths::find_model(&app, name).is_some() });
+    ModelsInfo {
+        folder: paths::models_dir(&app).to_string_lossy().into(),
+        files,
+        required: vec![
+            req(&s.live_model, "Live transcript and dictation"),
+            req(&s.refine_model, "Improve transcript"),
+            req(&s.llm_model, "Summary, key points & homework"),
+            req(&s.dictation_model, "Dictation grammar fixes"),
+        ],
+    }
+}
+
+#[tauri::command]
+fn open_models_folder(app: AppHandle) -> CmdResult<()> {
+    tauri_plugin_opener::open_path(paths::models_dir(&app), None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+fn get_prompt(state: tauri::State<AppState>) -> Option<Value> {
+    state.prompt.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn hide_prompt(app: AppHandle, state: tauri::State<AppState>) {
+    *state.prompt.lock().unwrap() = None;
+    if let Some(w) = app.get_webview_window("prompt") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn open_meeting(app: AppHandle, id: i64) {
+    show_main(&app);
+    let _ = app.emit_to("main", "open-meeting", id);
+}
+
+// ---------------------------------------------------------------- app
+
+/// Command-line control, e.g. from a keyboard shortcut or script:
+/// `wfaster-ai.exe --start-notes` / `--stop-notes`. Returns true if a switch was handled.
+fn handle_cli(app: &AppHandle, args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--start-notes") {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = start_recording(&app, None) {
+                show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") }));
+            }
+        });
+        return true;
+    }
+    if args.iter().any(|a| a == "--stop-notes") {
+        let app = app.clone();
+        std::thread::spawn(move || stop_recording(&app));
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !handle_cli(app, &args) {
+                show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let db = Arc::new(Db::open(&paths::data_dir(&handle).join("wfaster.db"))?);
+            let settings: Settings = db
+                .get_kv("settings")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (post_tx, post_rx) = tokio::sync::mpsc::unbounded_channel();
+            app.manage(AppState {
+                db,
+                engines: Arc::new(Engines::new(handle.clone())),
+                settings: RwLock::new(settings.clone()),
+                session: Mutex::new(None),
+                live_tx,
+                post_tx: post_tx.clone(),
+                backlog: recorder::backlog_counter(),
+                mic_apps: Mutex::new(Vec::new()),
+                prompt: Mutex::new(None),
+                tray_toggle: Mutex::new(None),
+                warnings: Mutex::new(Vec::new()),
+            });
+            recorder::spawn_live_worker(handle.clone(), live_rx, post_tx);
+            recorder::spawn_post_worker(handle.clone(), post_rx);
+            build_tray(app)?;
+            detector::spawn(handle.clone());
+            dictation::spawn(handle.clone());
+            dictation::warm_up(&handle);
+
+            // Warm up the speech engine so the first meeting starts instantly.
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = h.state::<AppState>();
+                let model = st.settings.read().unwrap().live_model.clone();
+                let _ = st.engines.ensure_whisper(&model).await;
+            });
+
+            let args: Vec<String> = std::env::args().collect();
+            let quiet = args.iter().any(|a| a == "--minimized");
+            if !handle_cli(&handle, &args) && !quiet {
+                show_main(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing a window keeps the app in the tray so meetings are still detected.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            start_notes,
+            stop_notes,
+            list_meetings,
+            get_meeting,
+            delete_meeting,
+            rename_meeting,
+            regenerate_notes,
+            improve_transcript,
+            set_homework_done,
+            export_markdown,
+            get_settings,
+            save_settings,
+            models_info,
+            open_models_folder,
+            get_prompt,
+            hide_prompt,
+            open_meeting,
+            list_dictations,
+            delete_dictation
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building wfaster");
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            stop_recording(app);
+        }
+    });
+}

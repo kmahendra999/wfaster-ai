@@ -1,0 +1,174 @@
+import { useEffect, useState } from "react";
+import { api, HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
+import { checkForUpdates } from "./updates";
+
+interface Props {
+  status: Status | null;
+  onToast: (msg: string) => void;
+  onModels: (m: ModelsInfo) => void;
+}
+
+const LANGS: [string, string][] = [
+  ["auto", "Detect automatically"],
+  ["en", "English"],
+  ["hi", "Hindi"],
+  ["mr", "Marathi"],
+  ["ta", "Tamil"],
+  ["te", "Telugu"],
+  ["bn", "Bengali"],
+  ["gu", "Gujarati"],
+  ["es", "Spanish"],
+  ["fr", "French"],
+  ["de", "German"],
+];
+
+const NOTE_LANGS = ["English", "Hindi", "the same language as the meeting"];
+
+function size(bytes: number) {
+  return bytes > 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+}
+
+export default function SettingsView({ status, onToast, onModels }: Props) {
+  const [s, setS] = useState<Settings | null>(null);
+  const [models, setModels] = useState<ModelsInfo | null>(null);
+  const [updating, setUpdating] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.settings().then(setS);
+    api.models().then((m) => {
+      setModels(m);
+      onModels(m);
+    });
+  }, [onModels]);
+
+  if (!s) return <div className="loading">Loading…</div>;
+
+  const update = async (patch: Partial<Settings>) => {
+    const next = { ...s, ...patch };
+    setS(next);
+    try {
+      await api.saveSettings(next);
+      const m = await api.models();
+      setModels(m);
+      onModels(m);
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const whisperFiles = models?.files.filter((f) => f.name.toLowerCase().endsWith(".bin")) ?? [];
+  const llmFiles = models?.files.filter((f) => f.name.toLowerCase().endsWith(".gguf")) ?? [];
+
+  const Toggle = ({ k, label, hint }: { k: keyof Settings; label: string; hint?: string }) => (
+    <label className="row toggle-row">
+      <span>
+        <span className="row-label">{label}</span>
+        {hint && <span className="row-hint">{hint}</span>}
+      </span>
+      <input type="checkbox" className="switch" checked={s[k] as boolean} onChange={(e) => update({ [k]: e.target.checked } as Partial<Settings>)} />
+    </label>
+  );
+
+  const Select = ({ k, label, options, hint }: { k: keyof Settings; label: string; options: [string, string][]; hint?: string }) => (
+    <label className="row">
+      <span>
+        <span className="row-label">{label}</span>
+        {hint && <span className="row-hint">{hint}</span>}
+      </span>
+      <select value={s[k] as string} onChange={(e) => update({ [k]: e.target.value } as Partial<Settings>)}>
+        {!options.some(([v]) => v === s[k]) && <option value={s[k] as string}>{s[k] as string} (missing)</option>}
+        {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select>
+    </label>
+  );
+
+  return (
+    <div className="settings scroll">
+      <h1>Settings</h1>
+
+      <section className="card">
+        <h2>Dictation</h2>
+        <Toggle k="dictationEnabled" label="Hold a key to dictate in any app" hint="Speak while holding the key; the text is typed where your cursor is when you let go." />
+        <Select k="dictationHotkey" label="Dictation key" options={HOTKEYS} hint="Hold to talk. While holding, Space switches to hands-free; Esc cancels." />
+        <Toggle k="dictationCleanup" label="Fix grammar and remove filler words" hint="Uses a small local AI model. Turn off for the raw transcript (slightly faster)." />
+        <Select k="dictationModel" label="Grammar model" options={llmFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} />
+      </section>
+
+      <section className="card">
+        <h2>Meeting detection</h2>
+        <Toggle k="autoDetect" label="Detect meetings automatically" hint="When Zoom, Teams, Slack, WhatsApp or a browser call starts using your microphone." />
+        <Toggle k="autoStart" label="Start notes without asking" hint="Off: a small card asks first. On: notes start right away." />
+        <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the meeting app releases the microphone, then writes the notes." />
+        <Toggle k="launchAtLogin" label="Start wfaster when Windows starts" hint="Runs quietly in the tray so no meeting is missed." />
+        <div className="row">
+          <span className="row-label">Using the microphone now</span>
+          <span className="muted">{status?.micApps.length ? status.micApps.map((a) => a.name).join(", ") : "No apps"}</span>
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>Recording</h2>
+        <Toggle k="captureSystemAudio" label="Record the other participants" hint="Captures what your computer plays (the call audio) as “Others”. Use headphones for the cleanest result." />
+        <Toggle k="keepAudio" label="Keep audio recordings" hint="Saved on this PC. Needed for “Improve transcript”." />
+      </section>
+
+      <section className="card">
+        <h2>Transcription</h2>
+        <Select k="language" label="Spoken language" options={LANGS} hint="Detect automatically handles meetings that mix Hindi and English. Picking one language makes live transcription about 2× faster." />
+        <Select k="liveModel" label="Live transcript model" options={whisperFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} hint="Smaller is faster. small-q5_1 keeps up in real time on most PCs." />
+        <Select k="refineModel" label="“Improve transcript” model" options={whisperFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} hint="Used after the meeting for a more accurate transcript." />
+        <Toggle k="autoRefine" label="Improve every transcript automatically" hint="Slower: runs the accurate model after each meeting before writing notes." />
+      </section>
+
+      <section className="card">
+        <h2>Notes</h2>
+        <Select k="notesLanguage" label="Write notes in" options={NOTE_LANGS.map((l) => [l, l[0].toUpperCase() + l.slice(1)])} />
+        <Select k="llmModel" label="AI model for notes" options={llmFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} hint="Writes the summary, key points, decisions and homework." />
+      </section>
+
+      <section className="card">
+        <h2>Models</h2>
+        <p className="row-hint">Models are files on this PC. To set up another computer without internet, copy this folder to it.</p>
+        <div className="row">
+          <code className="path">{models?.folder}</code>
+          <button onClick={() => api.openModelsFolder()}>Open folder</button>
+        </div>
+        <ul className="model-list">
+          {models?.required.map((r) => (
+            <li key={r.name + r.purpose} className={r.present ? "ok" : "missing"}>
+              <span className="mark">{r.present ? "✓" : "!"}</span>
+              <span className="model-name">{r.name}</span>
+              <span className="muted">{r.purpose}</span>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section className="card">
+        <h2>Privacy & updates</h2>
+        <p className="row-hint">
+          wfaster works completely offline. Audio, transcripts and notes never leave this computer. The only time it connects to the internet is
+          when you check for updates.
+        </p>
+        <Toggle k="autoCheckUpdates" label="Check for updates when wfaster starts" hint="Off by default." />
+        <div className="row">
+          <span>
+            <span className="row-label">Version {status?.version}</span>
+            {updating && <span className="row-hint">{updating}</span>}
+          </span>
+          <button
+            disabled={!!updating}
+            onClick={async () => {
+              setUpdating("Checking…");
+              const msg = await checkForUpdates(false, (p) => setUpdating(`Downloading update… ${p}%`));
+              setUpdating(null);
+              if (msg) onToast(msg);
+            }}
+          >
+            Check for updates
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}

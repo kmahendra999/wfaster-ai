@@ -1,0 +1,214 @@
+import { invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+/**
+ * Tauri creates the windows before the backend's setup has finished, so the very first calls can fail with
+ * "state not managed". Retry those for a few seconds instead of showing an empty app.
+ */
+async function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rawInvoke<T>(cmd, args);
+    } catch (e) {
+      if (attempt < 40 && String(e).includes("not managed")) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+export type MeetingStatus = "recording" | "transcribing" | "summarizing" | "refining" | "done" | "stopped" | "error";
+
+export interface Homework {
+  task: string;
+  owner: string;
+  due: string;
+  done?: boolean;
+}
+
+export interface Notes {
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  decisions: string[];
+  homework: Homework[];
+  questions: string[];
+  transcriptPass?: string;
+  generatedAt?: number;
+}
+
+export interface Meeting {
+  id: number;
+  title: string;
+  app: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  status: MeetingStatus;
+  notes: Notes | null;
+  error: string | null;
+  hasRefined: boolean;
+}
+
+export interface Segment {
+  id: number;
+  meetingId: number;
+  speaker: "me" | "others";
+  pass: "live" | "refined";
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface MeetingDetail {
+  meeting: Meeting;
+  segments: Segment[];
+  hasAudio: boolean;
+}
+
+export interface MicApp {
+  id: string;
+  name: string;
+  meeting: boolean;
+}
+
+export interface Status {
+  recording: { meetingId: number; startedAt: number; app: string | null } | null;
+  micApps: MicApp[];
+  backlog: number;
+  warnings: string[];
+  version: string;
+}
+
+export interface Settings {
+  autoDetect: boolean;
+  autoStart: boolean;
+  autoStop: boolean;
+  captureSystemAudio: boolean;
+  liveModel: string;
+  refineModel: string;
+  autoRefine: boolean;
+  llmModel: string;
+  language: string;
+  notesLanguage: string;
+  keepAudio: boolean;
+  autoCheckUpdates: boolean;
+  launchAtLogin: boolean;
+  dictationEnabled: boolean;
+  dictationHotkey: string;
+  dictationCleanup: boolean;
+  dictationModel: string;
+}
+
+export interface Dictation {
+  id: number;
+  createdAt: number;
+  raw: string;
+  text: string;
+  audioMs: number;
+  tookMs: number;
+}
+
+export const HOTKEYS: [string, string][] = [
+  ["ctrl+win", "Ctrl + Win"],
+  ["right-ctrl", "Right Ctrl"],
+  ["right-alt", "Right Alt"],
+  ["f9", "F9"],
+];
+
+export const hotkeyLabel = (k: string) => HOTKEYS.find(([v]) => v === k)?.[1] ?? k;
+
+export interface ModelsInfo {
+  folder: string;
+  files: { name: string; size: number }[];
+  required: { name: string; purpose: string; present: boolean }[];
+}
+
+export type PromptPayload =
+  | { kind: "detected"; app: string }
+  | { kind: "started"; app: string; meetingId: number }
+  | { kind: "ready"; meetingId: number; title: string }
+  | { kind: "error"; message: string };
+
+export const api = {
+  status: () => invoke<Status>("get_status"),
+  start: (appName?: string) => invoke<number>("start_notes", { appName: appName ?? null }),
+  stop: () => invoke<void>("stop_notes"),
+  meetings: () => invoke<Meeting[]>("list_meetings"),
+  meeting: (id: number, pass?: "live" | "refined") => invoke<MeetingDetail>("get_meeting", { id, pass: pass ?? null }),
+  deleteMeeting: (id: number) => invoke<void>("delete_meeting", { id }),
+  rename: (id: number, title: string) => invoke<void>("rename_meeting", { id, title }),
+  regenerateNotes: (id: number) => invoke<void>("regenerate_notes", { id }),
+  improveTranscript: (id: number) => invoke<void>("improve_transcript", { id }),
+  setHomeworkDone: (id: number, index: number, done: boolean) => invoke<void>("set_homework_done", { id, index, done }),
+  exportMarkdown: (id: number) => invoke<string>("export_markdown", { id }),
+  settings: () => invoke<Settings>("get_settings"),
+  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  models: () => invoke<ModelsInfo>("models_info"),
+  openModelsFolder: () => invoke<void>("open_models_folder"),
+  prompt: () => invoke<PromptPayload | null>("get_prompt"),
+  hidePrompt: () => invoke<void>("hide_prompt"),
+  openMeeting: (id: number) => invoke<void>("open_meeting", { id }),
+  dictations: () => invoke<Dictation[]>("list_dictations"),
+  deleteDictation: (id: number) => invoke<void>("delete_dictation", { id }),
+};
+
+export function on<T>(event: string, cb: (payload: T) => void): () => void {
+  let unlisten: UnlistenFn | undefined;
+  let cancelled = false;
+  listen<T>(event, (e) => cb(e.payload)).then((u) => {
+    if (cancelled) u();
+    else unlisten = u;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+export function fmtClock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function fmtDuration(ms: number): string {
+  const min = Math.round(ms / 60000);
+  if (min < 1) return "< 1 min";
+  if (min < 60) return `${min} min`;
+  return `${Math.floor(min / 60)} h ${min % 60} min`;
+}
+
+export function dayLabel(ts: number): string {
+  const d = new Date(ts);
+  const today = new Date();
+  const y = new Date();
+  y.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === y.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: d.getFullYear() === today.getFullYear() ? undefined : "numeric",
+  });
+}
+
+export function timeLabel(ts: number): string {
+  return new Date(ts).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+export const STATUS_TEXT: Record<MeetingStatus, string> = {
+  recording: "Recording",
+  transcribing: "Finishing transcript",
+  summarizing: "Writing notes",
+  refining: "Improving transcript",
+  done: "Notes ready",
+  stopped: "Stopped",
+  error: "Error",
+};
