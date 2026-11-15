@@ -8,7 +8,7 @@ use crate::AppState;
 use anyhow::Result;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
@@ -23,23 +23,26 @@ enum Ev {
     Up,
     Space,
     Esc,
+    /// Another key was pressed while the dictation key was held (e.g. Ctrl + C): a shortcut, not dictation.
+    Other,
     /// The start/stop-notes shortcut (e.g. Win + Alt + M) was pressed.
     Notes,
 }
 
 static TX: OnceLock<Mutex<mpsc::Sender<Ev>>> = OnceLock::new();
-/// 0 = Ctrl+Win, 1 = Right Ctrl, 2 = Right Alt, 3 = F9, 255 = off
-static HOTKEY: AtomicU8 = AtomicU8::new(0);
-static LCTRL: AtomicBool = AtomicBool::new(false);
-static RCTRL: AtomicBool = AtomicBool::new(false);
-static LWIN: AtomicBool = AtomicBool::new(false);
-static RWIN: AtomicBool = AtomicBool::new(false);
-static RALT: AtomicBool = AtomicBool::new(false);
-static F9: AtomicBool = AtomicBool::new(false);
+/// The dictation key: every group must be held, and a group is satisfied by any one of its keys (e.g. left or
+/// right Ctrl). Virtual-key codes. Empty = dictation off.
+static HOTKEY: RwLock<Vec<Vec<u8>>> = RwLock::new(Vec::new());
+/// Which keys are down right now, by virtual-key code (only keys the user pressed, not wfaster's own).
+static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static PROCESSING: AtomicBool = AtomicBool::new(false);
-static WIN_USED: AtomicBool = AtomicBool::new(false);
+/// Win or Alt was held as (part of) the dictation key; releasing it must not open the Start menu / a menu bar.
+static MOD_USED: AtomicBool = AtomicBool::new(false);
+/// A modifier-only dictation key (Ctrl, Alt, Ctrl + Win ...) must be held this long on its own before the bar
+/// shows, so shortcuts like Ctrl + C never look like dictation. Audio is captured from the first moment.
+const HOLD_MS: u64 = 220;
 /// Start/stop-notes shortcut: 0 = off, 1 = Win+Alt+M, 2 = Ctrl+Alt+M, 3 = Ctrl+Shift+M.
 static NOTES_KEY: AtomicU8 = AtomicU8::new(1);
 /// M is held as part of the notes shortcut (ignore auto-repeat, swallow the key-up).
@@ -49,19 +52,145 @@ static NOTES_WIN_USED: AtomicBool = AtomicBool::new(false);
 const INJECT_MARK: usize = 0x5746_4153;
 const MAX_SECONDS: usize = 600;
 
+/// Presets ("caps-lock", "ctrl+win", ...) or keys recorded in Settings ("keys:20" = Caps Lock,
+/// "keys:162,91" = Left Ctrl + Left Win). Returns the key groups, empty if the value is not understood.
+pub fn parse_hotkey(name: &str) -> Vec<Vec<u8>> {
+    match name {
+        "ctrl+win" => vec![vec![0xA2, 0xA3], vec![0x5B, 0x5C]],
+        "caps-lock" => vec![vec![0x14]],
+        "left-ctrl" => vec![vec![0xA2]],
+        "right-ctrl" => vec![vec![0xA3]],
+        "right-alt" => vec![vec![0xA5]],
+        "f9" => vec![vec![0x78]],
+        _ => name
+            .strip_prefix("keys:")
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|v| v.trim().parse::<u8>().ok())
+                    .filter(|&v| v != 0)
+                    .take(3)
+                    .map(|v| vec![v])
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 pub fn set_hotkey(name: &str, enabled: bool) {
-    let code = if !enabled {
-        255
-    } else {
-        match name {
-            "right-ctrl" => 1,
-            "right-alt" => 2,
-            "f9" => 3,
-            _ => 0,
-        }
-    };
-    HOTKEY.store(code, Ordering::SeqCst);
+    let mut groups = if enabled { parse_hotkey(name) } else { Vec::new() };
+    if enabled && groups.is_empty() {
+        groups = parse_hotkey("ctrl+win");
+    }
+    *HOTKEY.write().unwrap() = groups;
     ACTIVE.store(false, Ordering::SeqCst);
+}
+
+fn is_modifier(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// Keys you type with: they can't be the dictation key on their own.
+fn is_typing_key(vk: u8) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+fn modifier_only() -> bool {
+    let g = HOTKEY.read().unwrap();
+    !g.is_empty() && g.iter().flatten().all(|&k| is_modifier(k))
+}
+
+fn combo_held(groups: &[Vec<u8>], is_down: impl Fn(u8) -> bool) -> bool {
+    !groups.is_empty() && groups.iter().all(|g| g.iter().any(|&k| is_down(k)))
+}
+
+pub fn key_name(vk: u8) -> String {
+    let name = match vk {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x10 => "Shift",
+        0x11 => "Ctrl",
+        0x12 => "Alt",
+        0x13 => "Pause",
+        0x14 => "Caps Lock",
+        0x1B => "Esc",
+        0x20 => "Space",
+        0x21 => "Page Up",
+        0x22 => "Page Down",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left arrow",
+        0x26 => "Up arrow",
+        0x27 => "Right arrow",
+        0x28 => "Down arrow",
+        0x2C => "Print Screen",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x5B => "Left Win",
+        0x5C => "Right Win",
+        0x5D => "Menu key",
+        0x90 => "Num Lock",
+        0x91 => "Scroll Lock",
+        0xA0 => "Left Shift",
+        0xA1 => "Right Shift",
+        0xA2 => "Left Ctrl",
+        0xA3 => "Right Ctrl",
+        0xA4 => "Left Alt",
+        0xA5 => "Right Alt",
+        0xAD => "Mute",
+        0xAE => "Volume Down",
+        0xAF => "Volume Up",
+        0xB0 => "Next Track",
+        0xB1 => "Previous Track",
+        0xB2 => "Stop",
+        0xB3 => "Play/Pause",
+        0x30..=0x39 | 0x41..=0x5A => return (vk as char).to_string(),
+        0x60..=0x69 => return format!("Num {}", vk - 0x60),
+        0x70..=0x87 => return format!("F{}", vk - 0x6F),
+        _ => return format!("Key {vk:#04X}"),
+    };
+    name.to_string()
+}
+
+/// Human-readable name of a dictation key setting, e.g. "Caps Lock" or "Left Ctrl + Left Win".
+pub fn hotkey_label(value: &str) -> String {
+    match value {
+        "ctrl+win" | "" => "Ctrl + Win".into(),
+        "caps-lock" => "Caps Lock".into(),
+        "left-ctrl" => "Left Ctrl".into(),
+        "right-ctrl" => "Right Ctrl".into(),
+        "right-alt" => "Right Alt".into(),
+        "f9" => "F9".into(),
+        _ => {
+            let g = parse_hotkey(value);
+            if g.is_empty() { "Ctrl + Win".into() } else { g.iter().map(|k| key_name(k[0])).collect::<Vec<_>>().join(" + ") }
+        }
+    }
+}
+
+/// Turns recorded keys into a setting value, refusing keys that would get in the way of typing.
+pub fn hotkey_from_keys(keys: &[u8]) -> Result<String, String> {
+    if keys.is_empty() {
+        return Err("No key was recorded.".into());
+    }
+    let label = keys.iter().map(|&k| key_name(k)).collect::<Vec<_>>().join(" + ");
+    if keys.iter().all(|&k| is_typing_key(k)) {
+        return Err(format!(
+            "{label} is used for typing, so it can't be the dictation key. Try Caps Lock, Ctrl, Alt or a function key like F8."
+        ));
+    }
+    if keys.len() == 1 && matches!(keys[0], 0x10 | 0xA0 | 0xA1) {
+        return Err("Shift is used for capital letters, so it can't be the dictation key on its own.".into());
+    }
+    Ok(format!("keys:{}", keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",")))
+}
+
+/// Settings > "Record a key" reads the keys in wfaster's own window (the keyboard hook does not see keys while
+/// wfaster's web view has focus). Recording Caps Lock toggles it once; this puts it back off.
+pub fn turn_caps_lock_off() {
+    if unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0 {
+        send_keys(&[key(VK_CAPITAL, false), key(VK_CAPITAL, true)]);
+    }
 }
 
 /// The notes shortcut is read by the same low-level keyboard hook as dictation, not RegisterHotKey: Windows
@@ -110,6 +239,41 @@ fn handle_notes_key(vk: u32, msg: u32) -> bool {
     true
 }
 
+// ---------------------------------------------------------------- diagnostics log
+//
+// %LOCALAPPDATA%\com.wfaster.app\logs\keyboard.log: whether the keyboard hook installed and which dictation
+// events happened (key down/up, cancel). Never which keys were typed. Written by a separate thread so the
+// hook itself never waits on disk.
+
+static LOG_TX: OnceLock<Mutex<mpsc::Sender<String>>> = OnceLock::new();
+
+fn start_log(app: &AppHandle) {
+    let path = crate::paths::logs_dir(app).join("keyboard.log");
+    let (tx, rx) = mpsc::channel::<String>();
+    let _ = LOG_TX.set(Mutex::new(tx));
+    std::thread::Builder::new()
+        .name("keyboard-log".into())
+        .spawn(move || {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path).ok();
+            while let Ok(line) = rx.recv() {
+                if let Some(f) = f.as_mut() {
+                    let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
+                    let _ = f.flush();
+                }
+            }
+        })
+        .ok();
+}
+
+fn klog(line: String) {
+    if let Some(tx) = LOG_TX.get() {
+        if let Ok(tx) = tx.try_lock() {
+            let _ = tx.send(line);
+        }
+    }
+}
+
 fn send(ev: Ev) {
     if let Some(tx) = TX.get() {
         let _ = tx.lock().unwrap().send(ev);
@@ -120,61 +284,55 @@ fn send(ev: Ev) {
 
 /// Returns true to swallow the key so the focused app never sees it.
 fn handle_key(vk: u32, msg: u32) -> bool {
-    let hk = HOTKEY.load(Ordering::SeqCst);
-    if hk == 255 {
+    if vk > 255 {
         return false;
     }
+    let vk8 = vk as u8;
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let is = |k: VIRTUAL_KEY| vk == k as u32;
-    if is(VK_LCONTROL) {
-        LCTRL.store(down, Ordering::SeqCst);
-    } else if is(VK_RCONTROL) {
-        RCTRL.store(down, Ordering::SeqCst);
-    } else if is(VK_LWIN) {
-        LWIN.store(down, Ordering::SeqCst);
-    } else if is(VK_RWIN) {
-        RWIN.store(down, Ordering::SeqCst);
-    } else if is(VK_RMENU) {
-        RALT.store(down, Ordering::SeqCst);
-    } else if is(VK_F9) {
-        F9.store(down, Ordering::SeqCst);
+    DOWN[vk as usize].store(down, Ordering::SeqCst);
+    let groups = HOTKEY.read().unwrap();
+    if groups.is_empty() {
+        return false;
     }
-    let g = |a: &AtomicBool| a.load(Ordering::SeqCst);
-    let combo = match hk {
-        0 => (g(&LCTRL) || g(&RCTRL)) && (g(&LWIN) || g(&RWIN)),
-        1 => g(&RCTRL),
-        2 => g(&RALT),
-        3 => g(&F9),
-        _ => false,
-    };
+    let in_hotkey = groups.iter().any(|g| g.contains(&vk8));
+    let combo = combo_held(&groups, |k| DOWN[k as usize].load(Ordering::SeqCst));
     if combo != ACTIVE.swap(combo, Ordering::SeqCst) {
         send(if combo { Ev::Down } else { Ev::Up });
-        if combo && hk == 0 {
-            WIN_USED.store(true, Ordering::SeqCst);
+        if combo && groups.iter().flatten().any(|&k| matches!(k, 0x12 | 0x5B | 0x5C | 0xA4 | 0xA5)) {
+            MOD_USED.store(true, Ordering::SeqCst);
         }
     }
-    let recording = RECORDING.load(Ordering::SeqCst);
-    if down && recording && is(VK_SPACE) && combo {
-        send(Ev::Space);
-        return true;
+    if down && !in_hotkey {
+        let recording = RECORDING.load(Ordering::SeqCst);
+        if recording && combo && vk == VK_SPACE as u32 {
+            send(Ev::Space);
+            return true;
+        }
+        if recording && vk == VK_ESCAPE as u32 {
+            send(Ev::Esc);
+            return true;
+        }
+        if combo {
+            // e.g. Ctrl + C with Ctrl as the dictation key: let the shortcut through, drop the dictation.
+            send(Ev::Other);
+        }
     }
-    if down && recording && is(VK_ESCAPE) {
-        send(Ev::Esc);
-        return true;
-    }
-    // Releasing Win after Ctrl+Win would open the Start menu; a harmless dummy key press prevents that.
-    if !down && (is(VK_LWIN) || is(VK_RWIN)) && WIN_USED.swap(false, Ordering::SeqCst) {
+    // Releasing Win (Start menu) or Alt (menu bar) that was held for dictation: a harmless dummy key prevents that.
+    if !down && in_hotkey && matches!(vk8, 0x12 | 0x5B | 0x5C | 0xA4 | 0xA5) && MOD_USED.swap(false, Ordering::SeqCst) {
         send_keys(&[key(0xE8, false), key(0xE8, true)]);
     }
-    (hk == 3 && is(VK_F9)) || (hk == 2 && is(VK_RMENU))
+    // Swallow Caps Lock, function keys and other non-modifier dictation keys (so Caps Lock doesn't toggle); keep
+    // Ctrl/Shift/Win/Alt flowing for shortcuts. Right Alt alone is swallowed as before (it is AltGr on some layouts).
+    in_hotkey && (!is_modifier(vk8) || (vk8 == 0xA5 && groups.len() == 1))
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let msg = wparam as u32;
-        // The notes shortcut also accepts simulated presses (macro tools, tests) except wfaster's own keystrokes.
-        if kb.dwExtraInfo != INJECT_MARK && handle_notes_key(kb.vkCode, msg) {
+        let ours = kb.dwExtraInfo == INJECT_MARK;
+        // The shortcuts also accept simulated presses (remappers, macro tools, tests) except wfaster's own keystrokes.
+        if !ours && handle_notes_key(kb.vkCode, msg) {
             return 1;
         }
         let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -182,7 +340,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             // The M was swallowed, so Windows saw a lone Win press: a dummy key keeps the Start menu closed.
             send_keys(&[key(0xE8, false), key(0xE8, true)]);
         }
-        if kb.flags & LLKHF_INJECTED == 0 && handle_key(kb.vkCode, msg) {
+        if !ours && handle_key(kb.vkCode, msg) {
             return 1;
         }
     }
@@ -196,9 +354,10 @@ fn spawn_hook() {
             let hmod = GetModuleHandleW(std::ptr::null());
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0);
             if hook.is_null() {
-                eprintln!("dictation: could not install keyboard hook");
+                klog(format!("hook install FAILED (error {})", windows_sys::Win32::Foundation::GetLastError()));
                 return;
             }
+            klog(format!("hook installed, dictation key {:?}, notes key {}", HOTKEY.read().unwrap(), NOTES_KEY.load(Ordering::SeqCst)));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -349,6 +508,16 @@ fn finish(app: &AppHandle, rec: Rec) {
     });
 }
 
+/// Drops a recording without transcribing it (Esc, or the key turned out to be part of a shortcut).
+fn cancel(app: &AppHandle, rec: Option<Rec>) {
+    if let Some(r) = rec {
+        RECORDING.store(false, Ordering::SeqCst);
+        r.capture.stop();
+        let _ = r.collector.join();
+        pill(app, "hidden", None);
+    }
+}
+
 fn hide_later(app: &AppHandle, ms: u64) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -420,6 +589,7 @@ async fn process(app: &AppHandle, samples: Vec<f32>) -> Result<Option<String>> {
 }
 
 pub fn spawn(app: AppHandle) {
+    start_log(&app);
     let (tx, rx) = mpsc::channel::<Ev>();
     let _ = TX.set(Mutex::new(tx));
     {
@@ -433,6 +603,7 @@ pub fn spawn(app: AppHandle) {
             let mut rec: Option<Rec> = None;
             let mut ignore_up = false;
             while let Ok(ev) = rx.recv() {
+                klog(format!("dictation thread got {ev:?} (recording={})", rec.is_some()));
                 match ev {
                     Ev::Notes => crate::toggle_recording(&app),
                     Ev::Down => {
@@ -448,6 +619,31 @@ pub fn spawn(app: AppHandle) {
                             Ok(r) => {
                                 rec = Some(r);
                                 RECORDING.store(true, Ordering::SeqCst);
+                                if modifier_only() {
+                                    // Ctrl / Alt / Win are also used for shortcuts: listen right away, but show the
+                                    // bar only once the key has been held on its own for a moment.
+                                    match rx.recv_timeout(Duration::from_millis(HOLD_MS)) {
+                                        Ok(Ev::Up) => {
+                                            cancel(&app, rec.take());
+                                            continue;
+                                        }
+                                        Ok(Ev::Other) | Ok(Ev::Esc) => {
+                                            cancel(&app, rec.take());
+                                            ignore_up = true;
+                                            continue;
+                                        }
+                                        Ok(Ev::Space) => {
+                                            if let Some(r) = rec.as_mut() {
+                                                r.hands_free = true;
+                                            }
+                                            pill(&app, "handsfree", None);
+                                            continue;
+                                        }
+                                        Ok(Ev::Notes) => crate::toggle_recording(&app),
+                                        Ok(Ev::Down) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
                                 pill(&app, "recording", None);
                             }
                             Err(e) => {
@@ -470,12 +666,11 @@ pub fn spawn(app: AppHandle) {
                             pill(&app, "handsfree", None);
                         }
                     }
-                    Ev::Esc => {
-                        if let Some(r) = rec.take() {
-                            RECORDING.store(false, Ordering::SeqCst);
-                            r.capture.stop();
-                            let _ = r.collector.join();
-                            pill(&app, "hidden", None);
+                    Ev::Esc => cancel(&app, rec.take()),
+                    Ev::Other => {
+                        if rec.as_ref().is_some_and(|r| !r.hands_free) {
+                            cancel(&app, rec.take());
+                            ignore_up = true;
                         }
                     }
                 }
@@ -498,7 +693,39 @@ pub fn warm_up(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_cleanup, notes_combo};
+    use super::{accept_cleanup, combo_held, hotkey_from_keys, hotkey_label, notes_combo, parse_hotkey};
+
+    #[test]
+    fn dictation_key_presets_and_recorded_keys() {
+        assert_eq!(parse_hotkey("caps-lock"), vec![vec![0x14]]);
+        assert_eq!(parse_hotkey("ctrl+win"), vec![vec![0xA2, 0xA3], vec![0x5B, 0x5C]]);
+        assert_eq!(parse_hotkey("keys:162,91"), vec![vec![0xA2], vec![0x5B]]);
+        assert!(parse_hotkey("nonsense").is_empty());
+        assert_eq!(hotkey_label("caps-lock"), "Caps Lock");
+        assert_eq!(hotkey_label("keys:162,91"), "Left Ctrl + Left Win");
+        assert_eq!(hotkey_label("keys:119"), "F8");
+    }
+
+    #[test]
+    fn recorded_keys_that_would_block_typing_are_refused() {
+        assert_eq!(hotkey_from_keys(&[0x14]).unwrap(), "keys:20"); // Caps Lock
+        assert_eq!(hotkey_from_keys(&[0xA2]).unwrap(), "keys:162"); // Left Ctrl
+        assert_eq!(hotkey_from_keys(&[0xA2, 0x20]).unwrap(), "keys:162,32"); // Ctrl + Space
+        assert!(hotkey_from_keys(&[0x41]).is_err(), "A");
+        assert!(hotkey_from_keys(&[0x20]).is_err(), "Space");
+        assert!(hotkey_from_keys(&[0x41, 0x42]).is_err(), "A + B");
+        assert!(hotkey_from_keys(&[0xA0]).is_err(), "Shift alone");
+        assert!(hotkey_from_keys(&[]).is_err());
+    }
+
+    #[test]
+    fn combo_needs_one_key_from_every_group() {
+        let ctrl_win = parse_hotkey("ctrl+win");
+        assert!(combo_held(&ctrl_win, |k| k == 0xA3 || k == 0x5B)); // right Ctrl + left Win
+        assert!(!combo_held(&ctrl_win, |k| k == 0xA3));
+        assert!(combo_held(&parse_hotkey("caps-lock"), |k| k == 0x14));
+        assert!(!combo_held(&[], |_| true), "no dictation key = never held");
+    }
 
     #[test]
     fn notes_shortcut_needs_exactly_its_modifiers() {

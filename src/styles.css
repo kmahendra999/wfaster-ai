@@ -264,6 +264,9 @@ html[data-window="prompt"] body { background: var(--panel); }
 .prompt-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .prompt-warning { background: var(--warn); }
 
+/* ---- settings: a control group on the right of a row (dictation key select + "Record a key") */
+.row-controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+
 /* ---- sidebar search */
 .side-search { margin: 6px 0 2px; }
 .side-search input {

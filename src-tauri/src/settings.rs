@@ -38,8 +38,12 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// Hold-to-talk dictation into any app.
     pub dictation_enabled: bool,
-    /// "ctrl+win" | "right-ctrl" | "right-alt" | "f9"
+    /// Preset ("caps-lock" | "ctrl+win" | "left-ctrl" | "right-ctrl" | "right-alt" | "f9") or keys recorded in
+    /// Settings as virtual-key codes, e.g. "keys:20" (Caps Lock) or "keys:162,32" (Left Ctrl + Space).
     pub dictation_hotkey: String,
+    /// Display name of the dictation key, filled in when settings are read (not stored).
+    #[serde(skip_deserializing)]
+    pub dictation_hotkey_label: String,
     /// Fix grammar, punctuation and filler words with the small local model before typing.
     pub dictation_cleanup: bool,
     /// Small LLM used for dictation cleanup.
@@ -72,6 +76,7 @@ impl Default for Settings {
             launch_at_login: false,
             dictation_enabled: true,
             dictation_hotkey: "ctrl+win".into(),
+            dictation_hotkey_label: String::new(),
             dictation_cleanup: true,
             dictation_model: DICTATION_LLM_DEFAULT.into(),
             max_recording_minutes: 180,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, HOTKEYS, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
+import { api, codeToVk, HOTKEYS, hotkeyLabel, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
 import { checkForUpdates } from "./updates";
 
 interface Props {
@@ -32,6 +32,7 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
   const [s, setS] = useState<Settings | null>(null);
   const [models, setModels] = useState<ModelsInfo | null>(null);
   const [updating, setUpdating] = useState<string | null>(null);
+  const [capturing, setCapturing] = useState(false);
 
   useEffect(() => {
     api.settings().then(setS);
@@ -54,6 +55,53 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
     } catch (e) {
       onToast(String(e));
     }
+  };
+
+  /** "Record a key": the keys held together (up to 3) become the dictation key when the first is released. */
+  const recordKey = () => {
+    setCapturing(true);
+    const order: number[] = [];
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = async (keys: number[] | null) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", up, true);
+      setCapturing(false);
+      if (!keys?.length) {
+        onToast("No key recorded. Click “Record a key…” and hold the key you want.");
+        return;
+      }
+      try {
+        const k = await api.dictationKeyFromKeys(keys);
+        await update({ dictationHotkey: k.value, dictationHotkeyLabel: k.label });
+        onToast(`Dictation key set to ${k.label}. Hold it in any app and speak.`);
+      } catch (e) {
+        onToast(String(e));
+      }
+    };
+    const down = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (e.code === "Escape" && order.length === 0) {
+        finish(null);
+        return;
+      }
+      const vk = codeToVk(e.code);
+      if (vk != null && !order.includes(vk) && order.length < 3) order.push(vk);
+    };
+    const up = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const vk = codeToVk(e.code);
+      if (vk != null && order.includes(vk)) finish([...order]);
+    };
+    window.addEventListener("keydown", down, true);
+    window.addEventListener("keyup", up, true);
+    timer = setTimeout(() => finish(null), 15_000);
   };
 
   const whisperFiles = models?.files.filter((f) => f.name.toLowerCase().endsWith(".bin")) ?? [];
@@ -89,7 +137,25 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Dictation</h2>
         <Toggle k="dictationEnabled" label="Hold a key to dictate in any app" hint="Speak while holding the key; the text is typed where your cursor is when you let go." />
-        <Select k="dictationHotkey" label="Dictation key" options={HOTKEYS} hint="Hold to talk. While holding, Space switches to hands-free; Esc cancels." />
+        <div className="row">
+          <span>
+            <span className="row-label">Dictation key</span>
+            <span className="row-hint">
+              {capturing
+                ? "Press and hold the key you want now (or two keys together), then let go. Esc cancels."
+                : "Hold to talk, let go to type. While holding, Space switches to hands-free; Esc cancels. Pressing another key with it (like Ctrl + C) works as normal."}
+            </span>
+          </span>
+          <span className="row-controls">
+            <select value={s.dictationHotkey} disabled={capturing} onChange={(e) => update({ dictationHotkey: e.target.value })}>
+              {!HOTKEYS.some(([v]) => v === s.dictationHotkey) && <option value={s.dictationHotkey}>{hotkeyLabel(s)}</option>}
+              {HOTKEYS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <button className={capturing ? "primary" : ""} disabled={capturing} onClick={recordKey}>
+              {capturing ? "Press a key…" : "Record a key…"}
+            </button>
+          </span>
+        </div>
         <Toggle k="dictationCleanup" label="Fix grammar and remove filler words" hint="Uses a small local AI model. Turn off for the raw transcript (slightly faster)." />
         <Select k="dictationModel" label="Grammar model" options={llmFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} />
       </section>

@@ -463,7 +463,21 @@ fn export_markdown(state: tauri::State<AppState>, id: i64, transcript: Option<bo
 
 #[tauri::command]
 fn get_settings(state: tauri::State<AppState>) -> Settings {
-    state.settings.read().unwrap().clone()
+    let mut s = state.settings.read().unwrap().clone();
+    s.dictation_hotkey_label = dictation::hotkey_label(&s.dictation_hotkey);
+    s
+}
+
+/// Settings > "Record a key": the page reads the keys the user held (as Windows virtual-key codes); this checks
+/// they can be a dictation key and returns the setting value and its name.
+#[tauri::command]
+fn dictation_key_from_keys(keys: Vec<u8>) -> CmdResult<Value> {
+    let value = dictation::hotkey_from_keys(&keys)?;
+    if keys.contains(&0x14) {
+        // Recording Caps Lock toggled it once; from now on wfaster holds it back, so put it back off.
+        dictation::turn_caps_lock_off();
+    }
+    Ok(json!({ "value": value, "label": dictation::hotkey_label(&value) }))
 }
 
 #[tauri::command]
@@ -656,7 +670,8 @@ pub fn run() {
             set_user_notes,
             search_meetings,
             edit_segment,
-            delete_segment
+            delete_segment,
+            dictation_key_from_keys
         ])
         .build(tauri::generate_context!())
         .expect("error while building wfaster");

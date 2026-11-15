@@ -11,8 +11,14 @@ transcript or note ever leaves the machine.
   copy). **Resume** keeps recording into a finished meeting; meetings can be searched by title, notes or transcript.
   Notetaker settings: maximum recording length (3 h, with a 5-minute warning), start/stop shortcut (Win + Alt + M by
   default), live transcript on/off, and hiding wfaster from screen sharing.
-- **Dictation**: hold **Ctrl + Win** (configurable), speak, let go; the text is typed into whatever app has the cursor,
-  with grammar, punctuation, filler words and self-corrections fixed. Space while holding = hands-free, Esc = cancel.
+- **Dictation**: hold the dictation key, speak, let go; the text is typed into whatever app has the cursor, with
+  grammar, punctuation, filler words and self-corrections fixed. Space while holding = hands-free, Esc = cancel.
+  The key is chosen in Settings: Caps Lock, Ctrl + Win (default), Left/Right Ctrl, Right Alt, F9, or **Record a key…**
+  for any other key or two-key combination. Caps Lock and other non-modifier keys are held back (Caps Lock does not
+  toggle); with Ctrl/Alt/Win, pressing another key (e.g. Ctrl + C) works as a normal shortcut and drops the dictation.
+  Keys are read with a low-level keyboard hook, which does not receive keys while wfaster's own window has focus, so
+  dictate into other apps. `%LOCALAPPDATA%\com.wfaster.app\logs\keyboard.log` records hook start and dictation events
+  (never which keys were typed).
 
 Product analysis and roadmap: [docs/analysis-and-plan.md](docs/analysis-and-plan.md),
 [docs/wispr-flow-app-features.md](docs/wispr-flow-app-features.md).

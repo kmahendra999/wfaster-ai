@@ -100,6 +100,8 @@ export interface Settings {
   launchAtLogin: boolean;
   dictationEnabled: boolean;
   dictationHotkey: string;
+  /** Display name of the dictation key, e.g. "Caps Lock" (filled in by the backend). */
+  dictationHotkeyLabel: string;
   dictationCleanup: boolean;
   dictationModel: string;
   maxRecordingMinutes: number;
@@ -132,14 +134,40 @@ export interface Dictation {
   tookMs: number;
 }
 
+/** Dictation key presets. Any other key can be recorded in Settings ("keys:<virtual-key codes>"). */
 export const HOTKEYS: [string, string][] = [
+  ["caps-lock", "Caps Lock"],
   ["ctrl+win", "Ctrl + Win"],
+  ["left-ctrl", "Left Ctrl"],
   ["right-ctrl", "Right Ctrl"],
   ["right-alt", "Right Alt"],
   ["f9", "F9"],
 ];
 
-export const hotkeyLabel = (k: string) => HOTKEYS.find(([v]) => v === k)?.[1] ?? k;
+const NAMED_KEYS: Record<string, number> = {
+  CapsLock: 0x14, ControlLeft: 0xa2, ControlRight: 0xa3, AltLeft: 0xa4, AltRight: 0xa5, ShiftLeft: 0xa0,
+  ShiftRight: 0xa1, MetaLeft: 0x5b, MetaRight: 0x5c, OSLeft: 0x5b, OSRight: 0x5c, ContextMenu: 0x5d,
+  Space: 0x20, Enter: 0x0d, Tab: 0x09, Backspace: 0x08, Escape: 0x1b, Insert: 0x2d, Delete: 0x2e, Home: 0x24,
+  End: 0x23, PageUp: 0x21, PageDown: 0x22, ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
+  ScrollLock: 0x91, Pause: 0x13, NumLock: 0x90, PrintScreen: 0x2c, AudioVolumeMute: 0xad, AudioVolumeDown: 0xae,
+  AudioVolumeUp: 0xaf, MediaTrackNext: 0xb0, MediaTrackPrevious: 0xb1, MediaStop: 0xb2, MediaPlayPause: 0xb3,
+  Backquote: 0xc0, Minus: 0xbd, Equal: 0xbb, BracketLeft: 0xdb, BracketRight: 0xdd, Backslash: 0xdc,
+  Semicolon: 0xba, Quote: 0xde, Comma: 0xbc, Period: 0xbe, Slash: 0xbf, IntlBackslash: 0xe2,
+};
+
+/** Browser KeyboardEvent.code -> Windows virtual-key code (what the keyboard hook matches on). */
+export function codeToVk(code: string): number | null {
+  if (code in NAMED_KEYS) return NAMED_KEYS[code];
+  let m = /^F(\d{1,2})$/.exec(code);
+  if (m && +m[1] >= 1 && +m[1] <= 24) return 0x6f + +m[1];
+  if ((m = /^Key([A-Z])$/.exec(code))) return m[1].charCodeAt(0);
+  if ((m = /^Digit(\d)$/.exec(code))) return 0x30 + +m[1];
+  if ((m = /^Numpad(\d)$/.exec(code))) return 0x60 + +m[1];
+  return null;
+}
+
+export const hotkeyLabel = (s: Pick<Settings, "dictationHotkey" | "dictationHotkeyLabel">) =>
+  s.dictationHotkeyLabel || HOTKEYS.find(([v]) => v === s.dictationHotkey)?.[1] || s.dictationHotkey;
 
 export interface ModelsInfo {
   folder: string;
@@ -170,6 +198,8 @@ export const api = {
   setUserNotes: (id: number, text: string) => invoke<void>("set_user_notes", { id, text }),
   search: (query: string) => invoke<number[]>("search_meetings", { query }),
   editSegment: (id: number, text: string) => invoke<void>("edit_segment", { id, text }),
+  /** Checks keys recorded in Settings (Windows virtual-key codes) and returns the dictation key setting. */
+  dictationKeyFromKeys: (keys: number[]) => invoke<{ value: string; label: string }>("dictation_key_from_keys", { keys }),
   deleteSegment: (id: number) => invoke<void>("delete_segment", { id }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),

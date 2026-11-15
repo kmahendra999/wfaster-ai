@@ -22,7 +22,7 @@ export default function DictationView({ onToast, onSettings }: Props) {
 
   const words = items.reduce((n, d) => n + d.text.split(/\s+/).filter(Boolean).length, 0);
   const minutes = items.reduce((n, d) => n + d.audioMs, 0) / 60000;
-  const key = settings ? hotkeyLabel(settings.dictationHotkey) : "Ctrl + Win";
+  const key = settings ? hotkeyLabel(settings) : "Ctrl + Win";
 
   return (
     <div className="dictation scroll">
