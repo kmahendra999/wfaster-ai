@@ -242,10 +242,73 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Bumped on every show_prompt, so an auto-hide timer only hides the card it was started for.
+static PROMPT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// How long each card stays up if the user does not act on it.
+fn prompt_timeout(kind: &str) -> Duration {
+    Duration::from_secs(match kind {
+        "detected" => 45,
+        "started" => 8,
+        "warning" => 60,
+        _ => 20, // ready, error
+    })
+}
+
+fn hide_prompt_window(app: &AppHandle) {
+    *app.state::<AppState>().prompt.lock().unwrap() = None;
+    if let Some(w) = app.get_webview_window("prompt") {
+        let _ = w.hide();
+    }
+}
+
+/// Hides a window that something outside wfaster put on screen. Tauri's own `hide()` does nothing then: it
+/// remembers the window as hidden (it never showed it), so it skips the call. Ask Windows directly.
+fn force_hide(w: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = w.hwnd() {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd.0 as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
+        }
+    }
+}
+
+/// Hides the card or the dictation bar if it is on screen without wfaster having shown it. On 2026-11-16 the card
+/// window was seen as a blank white box at Windows' default position (74, 74) although wfaster never showed it;
+/// the windows are also transparent now, so a stray one is invisible for the second before this hides it.
+/// Tested by forcing the hidden card on screen with ShowWindow from another process.
+fn spawn_window_watchdog(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("window-watchdog".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(700));
+            let state = app.state::<AppState>();
+            if let Some(w) = app.get_webview_window("prompt") {
+                if state.prompt.lock().unwrap().is_none() && w.is_visible().unwrap_or(false) {
+                    force_hide(&w);
+                }
+            }
+            if let Some(w) = app.get_webview_window("pill") {
+                if !dictation::pill_expected() && w.is_visible().unwrap_or(false) {
+                    force_hide(&w);
+                }
+            }
+        })
+        .expect("watchdog thread");
+}
+
 /// Small always-on-top card in the bottom-right corner ("Meeting detected in Zoom — Take notes?").
 pub fn show_prompt(app: &AppHandle, payload: Value) {
     let state = app.state::<AppState>();
     *state.prompt.lock().unwrap() = Some(payload.clone());
+    let generation = PROMPT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let timeout = prompt_timeout(payload.get("kind").and_then(|k| k.as_str()).unwrap_or(""));
+    let h = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        if PROMPT_GEN.load(Ordering::SeqCst) == generation {
+            hide_prompt_window(&h);
+        }
+    });
     if let Some(w) = app.get_webview_window("prompt") {
         if let Ok(Some(m)) = w.primary_monitor() {
             let area = m.work_area();
@@ -544,11 +607,8 @@ fn get_prompt(state: tauri::State<AppState>) -> Option<Value> {
 }
 
 #[tauri::command]
-fn hide_prompt(app: AppHandle, state: tauri::State<AppState>) {
-    *state.prompt.lock().unwrap() = None;
-    if let Some(w) = app.get_webview_window("prompt") {
-        let _ = w.hide();
-    }
+fn hide_prompt(app: AppHandle) {
+    hide_prompt_window(&app);
 }
 
 #[tauri::command]
@@ -594,10 +654,14 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let db = Arc::new(Db::open(&paths::data_dir(&handle).join("wfaster.db"))?);
-            let settings: Settings = db
-                .get_kv("settings")?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+            let stored: Option<Value> = db.get_kv("settings")?.and_then(|s| serde_json::from_str(&s).ok());
+            let mut settings: Settings = stored.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+            if let Some(v) = &stored {
+                let version = v.get("settingsVersion").and_then(|n| n.as_u64()).unwrap_or(1) as u32;
+                if settings::migrate(&mut settings, version) {
+                    db.set_kv("settings", &serde_json::to_string(&settings)?)?;
+                }
+            }
             let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
             let (post_tx, post_rx) = tokio::sync::mpsc::unbounded_channel();
             app.manage(AppState {
@@ -619,6 +683,7 @@ pub fn run() {
             recorder::spawn_live_worker(handle.clone(), live_rx, post_tx);
             recorder::spawn_post_worker(handle.clone(), post_rx);
             build_tray(app)?;
+            spawn_window_watchdog(handle.clone());
             detector::spawn(handle.clone());
             dictation::spawn(handle.clone());
             dictation::warm_up(&handle);

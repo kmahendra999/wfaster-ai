@@ -1,6 +1,6 @@
 [package]
 name = "wfaster-ai"
-version = "0.1.0"
+version = "0.1.1"
 description = "Offline meeting notetaker and dictation for Windows"
 authors = ["wfaster"]
 edition = "2024"

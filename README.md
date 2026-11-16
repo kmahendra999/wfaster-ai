@@ -41,7 +41,7 @@ Models (in `%LOCALAPPDATA%\com.wfaster.app\models`, or a `models` folder next to
 | `ggml-small-q5_1.bin` (190 MB) | Live transcript and dictation |
 | `ggml-large-v3-turbo-q5_0.bin` (574 MB) | "Improve transcript" after a meeting |
 | `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (2.5 GB) | Summary, key points, homework |
-| `Qwen3-1.7B-Q4_K_M.gguf` (1.1 GB) | Dictation grammar cleanup |
+| `Qwen3-1.7B-Q4_K_M.gguf` (1.1 GB) | Optional faster dictation cleanup (default is the 4B model since 0.1.1) |
 
 Measured on an i9-12900K without a GPU: live transcription runs ~2.5x faster than real time; dictation cleanup takes
 0.4-2 s per sentence; notes for a 1-minute meeting take ~45 s (a 1-hour meeting ~5-8 min, in the background).

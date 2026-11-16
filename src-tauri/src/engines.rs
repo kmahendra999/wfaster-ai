@@ -36,11 +36,23 @@ pub enum LlmRole {
     Dictation,
 }
 
+/// Parallel slots of the dictation server: long dictations are cleaned in ~40-word chunks at the same time.
+/// Measured on an i9-12900K with the 4B model: a 200-word dictation took 17 s in one request (and was
+/// paraphrased), 7.5 s as 6 chunks over 4 slots.
+pub const DICTATION_SLOTS: u32 = 4;
+
 impl LlmRole {
+    /// Total context; each parallel slot gets an equal share (dictation: 2,048 tokens per slot).
     fn ctx(self) -> u32 {
         match self {
             LlmRole::Notes => 24_576,
-            LlmRole::Dictation => 4_096,
+            LlmRole::Dictation => 2_048 * DICTATION_SLOTS,
+        }
+    }
+    fn parallel(self) -> u32 {
+        match self {
+            LlmRole::Notes => 1,
+            LlmRole::Dictation => DICTATION_SLOTS,
         }
     }
     fn log_name(self) -> &'static str {
@@ -230,7 +242,7 @@ impl Engines {
             "-c".into(), role.ctx().to_string(),
             "-ctk".into(), "q8_0".into(),
             "-ctv".into(), "q8_0".into(),
-            "-np".into(), "1".into(),
+            "-np".into(), role.parallel().to_string(),
             "-t".into(), threads().to_string(),
             "-tb".into(), threads().to_string(),
             "--no-webui".into(),

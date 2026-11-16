@@ -253,8 +253,14 @@ html[data-window="pill"] #root { display: grid; place-items: center; }
 }
 
 /* ---------- prompt window */
-html[data-window="prompt"] body { background: var(--panel); }
-.prompt { height: 100%; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); background: var(--panel); }
+/* The card window is transparent: an empty card (no message yet) shows nothing, never a white box. */
+html[data-window="prompt"], html[data-window="prompt"] body, html[data-window="prompt"] #root { background: transparent; }
+html[data-window="prompt"] #root { padding: 8px; box-sizing: border-box; }
+.prompt {
+  height: 100%; box-sizing: border-box; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+  box-shadow: 0 2px 8px rgb(16 24 40 / 18%);
+}
 .prompt-head { display: flex; align-items: center; gap: 8px; }
 .prompt-icon { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .prompt-detected, .prompt-started { background: var(--rec); animation: blink 1.4s infinite; }

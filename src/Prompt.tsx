@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, on, type PromptPayload } from "./api";
 
-const AUTO_HIDE: Record<PromptPayload["kind"], number> = { detected: 45_000, started: 8_000, ready: 20_000, warning: 60_000, error: 20_000 };
-
-/** The small always-on-top card in the corner of the screen. */
+/**
+ * The small always-on-top card in the corner of the screen. The backend shows it, hides it after a while
+ * (see `prompt_timeout` in lib.rs) and hides it if it is ever on screen without a message.
+ */
 export default function Prompt() {
   const [p, setP] = useState<PromptPayload | null>(null);
 
@@ -11,12 +12,6 @@ export default function Prompt() {
     api.prompt().then(setP);
     return on<PromptPayload>("prompt", setP);
   }, []);
-
-  useEffect(() => {
-    if (!p) return;
-    const t = setTimeout(() => api.hidePrompt(), AUTO_HIDE[p.kind]);
-    return () => clearTimeout(t);
-  }, [p]);
 
   if (!p) return null;
   const close = () => api.hidePrompt();

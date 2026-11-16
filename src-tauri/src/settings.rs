@@ -4,8 +4,27 @@ use serde::{Deserialize, Serialize};
 pub const WHISPER_FAST: &str = "ggml-small-q5_1.bin";
 pub const WHISPER_ACCURATE: &str = "ggml-large-v3-turbo-q5_0.bin";
 pub const LLM_DEFAULT: &str = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
-/// Fast model for dictation cleanup: ~0.4-2 s per sentence on a 16-core CPU, handles self-corrections and Hinglish.
-pub const DICTATION_LLM_DEFAULT: &str = "Qwen3-1.7B-Q4_K_M.gguf";
+/// Dictation cleanup uses the same 4B model as the notes: measured on real dictations it fixed grammar without
+/// answering, translating or inventing text (~1 s per sentence on a 16-core CPU). The 1.7B model it replaced
+/// wrote a poem when asked to, translated "translate this" and copied example sentences into dictations.
+pub const DICTATION_LLM_DEFAULT: &str = LLM_DEFAULT;
+const OLD_DICTATION_LLM_DEFAULT: &str = "Qwen3-1.7B-Q4_K_M.gguf";
+
+/// Version of the stored settings; `migrate` brings older ones up to date.
+pub const SETTINGS_VERSION: u32 = 2;
+
+/// Upgrades settings saved by an older version (`stored` is the version they were saved with: 1 when the field
+/// is missing). Returns true if anything changed and the settings should be saved again.
+pub fn migrate(s: &mut Settings, stored: u32) -> bool {
+    if stored >= SETTINGS_VERSION {
+        return false;
+    }
+    if stored < 2 && s.dictation_model == OLD_DICTATION_LLM_DEFAULT {
+        s.dictation_model = DICTATION_LLM_DEFAULT.into();
+    }
+    s.settings_version = SETTINGS_VERSION;
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -56,6 +75,8 @@ pub struct Settings {
     pub hide_from_capture: bool,
     /// Global shortcut that starts/stops notes: "win+alt+m" | "ctrl+alt+m" | "ctrl+shift+m" | "off".
     pub notes_hotkey: String,
+    /// See `migrate`.
+    pub settings_version: u32,
 }
 
 impl Default for Settings {
@@ -83,6 +104,26 @@ impl Default for Settings {
             show_live_transcript: true,
             hide_from_capture: false,
             notes_hotkey: "win+alt+m".into(),
+            settings_version: SETTINGS_VERSION,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_move_dictation_to_the_4b_model_once() {
+        // Saved by 0.1.0: no settingsVersion, dictation on the 1.7B model.
+        let mut s: Settings = serde_json::from_str(r#"{"dictationModel":"Qwen3-1.7B-Q4_K_M.gguf"}"#).unwrap();
+        assert!(migrate(&mut s, 1));
+        assert_eq!(s.dictation_model, LLM_DEFAULT);
+        assert_eq!(s.settings_version, SETTINGS_VERSION);
+        // Chosen again after the upgrade: left alone.
+        s.dictation_model = OLD_DICTATION_LLM_DEFAULT.into();
+        let current = s.settings_version;
+        assert!(!migrate(&mut s, current));
+        assert_eq!(s.dictation_model, OLD_DICTATION_LLM_DEFAULT);
     }
 }
