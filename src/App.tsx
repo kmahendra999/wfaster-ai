@@ -3,6 +3,7 @@ import { api, dayLabel, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type 
 import MeetingView from "./MeetingView";
 import SettingsView from "./SettingsView";
 import DictationView from "./DictationView";
+import ModelDownload from "./ModelDownload";
 import { checkForUpdates } from "./updates";
 
 type View = { kind: "meeting"; id: number } | { kind: "settings" } | { kind: "dictation" } | { kind: "home" };
@@ -221,6 +222,7 @@ export default function App() {
               <div className="callout">
                 <strong>Models needed.</strong> {missingModels.map((m) => m.name).join(", ")} {missingModels.length > 1 ? "are" : "is"} missing.{" "}
                 <button className="link" onClick={() => setView({ kind: "settings" })}>Open Settings</button>
+                <ModelDownload models={models} onDone={setModels} onToast={setToast} />
               </div>
             ) : (
               <button className="primary" onClick={toggle} disabled={busy || !!recording}>Start notes now</button>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, codeToVk, HOTKEYS, hotkeyLabel, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
 import { checkForUpdates } from "./updates";
+import ModelDownload from "./ModelDownload";
 
 interface Props {
   status: Status | null;
@@ -163,7 +164,7 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Notetaker</h2>
         <Toggle k="autoDetect" label="Detect meetings automatically" hint="When Zoom, Teams, Slack, WhatsApp or a browser call starts using your microphone." />
-        <Toggle k="autoStart" label="Start notes without asking" hint="Off: a small card asks first. On: notes start right away." />
+        <Toggle k="autoStart" label="Start notes without asking" hint="On: notes start as soon as a call is detected (Zoom, Teams, Google Meet, ... by microphone, call sound or meeting tab) and the summary is written when it ends. Off: a small card asks first. Tell people before you record them." />
         <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the meeting app releases the microphone, then writes the notes." />
         <label className="row">
           <span>
@@ -209,6 +210,7 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Models</h2>
         <p className="row-hint">Models are files on this PC. To set up another computer without internet, copy this folder to it.</p>
+        <ModelDownload models={models} onDone={(m) => { setModels(m); onModels(m); }} onToast={onToast} />
         <div className="row">
           <code className="path">{models?.folder}</code>
           <button onClick={() => api.openModelsFolder()}>Open folder</button>
@@ -227,8 +229,8 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Privacy & updates</h2>
         <p className="row-hint">
-          wfaster works completely offline. Audio, transcripts and notes never leave this computer. The only time it connects to the internet is
-          when you check for updates.
+          wfaster works completely offline. Audio, transcripts and notes never leave this computer. It only connects to the internet when you
+          click Download models (once, after installing) or Check for updates.
         </p>
         <Toggle k="autoCheckUpdates" label="Check for updates when wfaster starts" hint="Off by default." />
         <div className="row">

@@ -173,6 +173,9 @@ export interface ModelsInfo {
   folder: string;
   files: { name: string; size: number }[];
   required: { name: string; purpose: string; present: boolean }[];
+  /** Missing models that "Download models" can fetch, and their total size. */
+  downloadable: string[];
+  downloadBytes: number;
 }
 
 export type PromptPayload =
@@ -205,6 +208,8 @@ export const api = {
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   models: () => invoke<ModelsInfo>("models_info"),
   openModelsFolder: () => invoke<void>("open_models_folder"),
+  /** Downloads the missing models (resolves when done); progress arrives as "models-download" events. */
+  downloadModels: () => invoke<void>("download_models"),
   prompt: () => invoke<PromptPayload | null>("get_prompt"),
   hidePrompt: () => invoke<void>("hide_prompt"),
   openMeeting: (id: number) => invoke<void>("open_meeting", { id }),

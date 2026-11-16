@@ -4,6 +4,7 @@ mod db;
 mod detector;
 mod dictation;
 mod engines;
+mod models;
 mod paths;
 mod recorder;
 mod settings;
@@ -577,6 +578,13 @@ struct ModelsInfo {
     folder: String,
     files: Vec<Value>,
     required: Vec<Value>,
+    /// Missing models that "Download models" can fetch, and their total size in bytes.
+    downloadable: Vec<String>,
+    download_bytes: u64,
+}
+
+fn wanted_models(s: &Settings) -> [String; 4] {
+    [s.live_model.clone(), s.refine_model.clone(), s.llm_model.clone(), s.dictation_model.clone()]
 }
 
 #[tauri::command]
@@ -584,6 +592,8 @@ fn models_info(app: AppHandle, state: tauri::State<AppState>) -> ModelsInfo {
     let s = state.settings.read().unwrap().clone();
     let files = paths::list_models(&app).into_iter().map(|(n, size)| json!({ "name": n, "size": size })).collect();
     let req = |name: &str, purpose: &str| json!({ "name": name, "purpose": purpose, "present": paths::find_model(&app, name).is_some() });
+    let wanted = wanted_models(&s);
+    let missing = models::missing(&app, &wanted.iter().map(String::as_str).collect::<Vec<_>>());
     ModelsInfo {
         folder: paths::models_dir(&app).to_string_lossy().into(),
         files,
@@ -593,7 +603,30 @@ fn models_info(app: AppHandle, state: tauri::State<AppState>) -> ModelsInfo {
             req(&s.llm_model, "Summary, key points & homework"),
             req(&s.dictation_model, "Dictation grammar fixes"),
         ],
+        downloadable: missing.iter().map(|m| m.file.to_string()).collect(),
+        download_bytes: missing.iter().map(|m| m.size).sum(),
     }
+}
+
+/// "Download models": fetches the missing models (the only network use besides "Check for updates"), then warms
+/// up the engines so wfaster is ready.
+#[tauri::command]
+async fn download_models(app: AppHandle) -> CmdResult<()> {
+    let s = app.state::<AppState>().settings.read().unwrap().clone();
+    let wanted = wanted_models(&s);
+    let refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    let missing = models::missing(&app, &refs);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    models::download(&app, missing).await.map_err(|e| format!("{e:#}"))?;
+    dictation::warm_up(&app);
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = h.state::<AppState>().engines.ensure_whisper(&s.live_model).await;
+    });
+    let _ = app.emit("status-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -679,6 +712,18 @@ pub fn run() {
                 hotkey_warning: Mutex::new(None),
             });
             apply_capture_protection(&handle, settings.hide_from_capture);
+            // "Start wfaster when Windows starts": (re)write the per-user startup entry so it points at this copy
+            // (it starts with --minimized, straight to the tray). No admin rights involved.
+            {
+                let autolaunch = handle.autolaunch();
+                let _ = if settings.launch_at_login {
+                    autolaunch.enable()
+                } else if autolaunch.is_enabled().unwrap_or(false) {
+                    autolaunch.disable()
+                } else {
+                    Ok(())
+                };
+            }
             apply_notes_hotkey(&handle, &settings.notes_hotkey);
             recorder::spawn_live_worker(handle.clone(), live_rx, post_tx);
             recorder::spawn_post_worker(handle.clone(), post_rx);
@@ -736,6 +781,7 @@ pub fn run() {
             search_meetings,
             edit_segment,
             delete_segment,
+            download_models,
             dictation_key_from_keys
         ])
         .build(tauri::generate_context!())

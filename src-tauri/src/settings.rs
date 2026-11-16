@@ -11,7 +11,7 @@ pub const DICTATION_LLM_DEFAULT: &str = LLM_DEFAULT;
 const OLD_DICTATION_LLM_DEFAULT: &str = "Qwen3-1.7B-Q4_K_M.gguf";
 
 /// Version of the stored settings; `migrate` brings older ones up to date.
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 /// Upgrades settings saved by an older version (`stored` is the version they were saved with: 1 when the field
 /// is missing). Returns true if anything changed and the settings should be saved again.
@@ -21,6 +21,12 @@ pub fn migrate(s: &mut Settings, stored: u32) -> bool {
     }
     if stored < 2 && s.dictation_model == OLD_DICTATION_LLM_DEFAULT {
         s.dictation_model = DICTATION_LLM_DEFAULT.into();
+    }
+    if stored < 3 {
+        // 0.1.2: wfaster runs in the background from sign-in and takes notes for every call without asking
+        // (the card says it is recording, with a Stop button). Older installs never chose otherwise.
+        s.auto_start = true;
+        s.launch_at_login = true;
     }
     s.settings_version = SETTINGS_VERSION;
     true
@@ -83,7 +89,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto_detect: true,
-            auto_start: false,
+            auto_start: true,
             auto_stop: true,
             capture_system_audio: true,
             live_model: WHISPER_FAST.into(),
@@ -94,7 +100,7 @@ impl Default for Settings {
             notes_language: "English".into(),
             keep_audio: true,
             auto_check_updates: false,
-            launch_at_login: false,
+            launch_at_login: true,
             dictation_enabled: true,
             dictation_hotkey: "ctrl+win".into(),
             dictation_hotkey_label: String::new(),
@@ -119,11 +125,14 @@ mod tests {
         let mut s: Settings = serde_json::from_str(r#"{"dictationModel":"Qwen3-1.7B-Q4_K_M.gguf"}"#).unwrap();
         assert!(migrate(&mut s, 1));
         assert_eq!(s.dictation_model, LLM_DEFAULT);
+        assert!(s.auto_start && s.launch_at_login, "background note-taking turned on by the 0.1.2 upgrade");
         assert_eq!(s.settings_version, SETTINGS_VERSION);
         // Chosen again after the upgrade: left alone.
         s.dictation_model = OLD_DICTATION_LLM_DEFAULT.into();
+        s.auto_start = false;
         let current = s.settings_version;
         assert!(!migrate(&mut s, current));
         assert_eq!(s.dictation_model, OLD_DICTATION_LLM_DEFAULT);
+        assert!(!s.auto_start, "a choice made after the upgrade is kept");
     }
 }

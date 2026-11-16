@@ -113,13 +113,227 @@ pub fn active_mic_apps() -> Vec<MicApp> {
     out
 }
 
+// ---------------------------------------------------------------- meeting signals
+//
+// A call is detected from three local signals, read every 2 seconds:
+//  1. a meeting app holds the microphone (above);
+//  2. a meeting app keeps playing sound (Windows audio sessions), e.g. a Zoom or Teams call while you are muted;
+//     an app must play for OUTPUT_FOR first, so notification sounds don't count;
+//  3. for browsers: a window whose title is a meeting site (Google Meet, Zoom, Teams, ...) while the browser holds
+//     the microphone or keeps playing sound. Sound or mic alone in a browser is a video or voice search, not a call.
+
+/// Desktop meeting apps whose sound output alone means a call is on.
+const OUTPUT_MEETING_APPS: &[(&str, &str)] = &[
+    ("zoom.exe", "Zoom"),
+    ("ms-teams.exe", "Microsoft Teams"),
+    ("teams.exe", "Microsoft Teams"),
+    ("ciscocollabhost.exe", "Webex"),
+    ("webexmta.exe", "Webex"),
+    ("webex.exe", "Webex"),
+    ("atmgr.exe", "Webex"),
+    ("g2mcomm.exe", "GoTo Meeting"),
+    ("goto.exe", "GoTo Meeting"),
+    ("ringcentral.exe", "RingCentral"),
+];
+
+const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
+
+/// How long an app must keep playing sound before it counts as a call.
+const OUTPUT_FOR: Duration = Duration::from_secs(6);
+
+fn is_browser(exe: &str) -> bool {
+    BROWSERS.contains(&exe)
+}
+
+/// Lowercase exe file name of a microphone-registry key (packaged apps keep their package name).
+fn exe_of(mic_key: &str) -> String {
+    mic_key.rsplit('#').next().unwrap_or(mic_key).to_lowercase()
+}
+
+/// The meeting site shown in a browser window title ("Meet – abc-defg-hij - Google Chrome" -> Google Meet).
+pub(crate) fn meeting_site(title: &str) -> Option<&'static str> {
+    let t = title.to_lowercase();
+    if t.starts_with("meet - ") || t.starts_with("meet – ") || t.contains("google meet") {
+        Some("Google Meet")
+    } else if t.contains("zoom meeting") || t.contains("zoom workplace") || t.contains("zoom webinar") {
+        Some("Zoom")
+    } else if t.contains("microsoft teams") || t.contains("| teams") {
+        Some("Microsoft Teams")
+    } else if t.contains("webex") {
+        Some("Webex")
+    } else if t.contains("jitsi meet") {
+        Some("Jitsi Meet")
+    } else if t.contains("whereby") {
+        Some("Whereby")
+    } else {
+        None
+    }
+}
+
+/// What the PC is doing right now, as far as meetings are concerned.
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    pub mic: Vec<MicApp>,
+    /// Exe names (lowercase) holding the microphone.
+    pub mic_exes: HashSet<String>,
+    /// Exe names that have been playing sound for at least OUTPUT_FOR.
+    pub playing: HashSet<String>,
+    /// (browser exe, meeting site) for each browser window showing a meeting site.
+    pub tabs: Vec<(String, &'static str)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Candidate {
+    /// Stable per source, so one call is only prompted / started once.
+    pub key: String,
+    pub name: String,
+    /// The browser running the call, for calls in a browser tab.
+    pub browser: Option<String>,
+}
+
+/// The calls going on right now.
+pub(crate) fn meetings(s: &Snapshot) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut add = |c: Candidate| {
+        if !out.iter().any(|o| o.name == c.name) {
+            out.push(c);
+        }
+    };
+    for a in s.mic.iter().filter(|a| a.meeting && !is_browser(&exe_of(&a.id))) {
+        add(Candidate { key: a.id.clone(), name: a.name.clone(), browser: None });
+    }
+    for (exe, name) in OUTPUT_MEETING_APPS {
+        if s.playing.contains(*exe) {
+            add(Candidate { key: format!("sound:{exe}"), name: name.to_string(), browser: None });
+        }
+    }
+    for (exe, site) in &s.tabs {
+        if s.mic_exes.contains(exe) || s.playing.contains(exe) {
+            add(Candidate { key: format!("tab:{exe}:{site}"), name: site.to_string(), browser: Some(exe.clone()) });
+        }
+    }
+    out
+}
+
+/// Is the call that is being recorded still going on? A browser call continues while the browser holds the
+/// microphone even if another tab is in front (the title then no longer shows the meeting).
+pub(crate) fn still_in_call(source: &str, browser: Option<&str>, s: &Snapshot) -> bool {
+    meetings(s).iter().any(|c| c.name == source) || browser.is_some_and(|b| s.mic_exes.contains(b))
+}
+
+/// Process id -> (lowercase exe name, parent process id).
+fn processes() -> std::collections::HashMap<u32, (String, u32)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            map.insert(e.th32ProcessID, (String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase(), e.th32ParentProcessID));
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+/// The app a process belongs to: WebView2 helpers (new Teams plays its audio from one) count as their host app.
+fn app_exe(pid: u32, procs: &std::collections::HashMap<u32, (String, u32)>) -> Option<String> {
+    let mut cur = pid;
+    for _ in 0..5 {
+        let (exe, parent) = procs.get(&cur)?;
+        if exe != "msedgewebview2.exe" {
+            return Some(exe.clone());
+        }
+        cur = *parent;
+    }
+    None
+}
+
+/// Process ids with an active sound-output session on any playback device.
+fn playing_pids() -> HashSet<u32> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    let mut out = HashSet::new();
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+        let Ok(devices) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(i) else { continue };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(session) = sessions.GetSession(j) else { continue };
+                if session.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                if let Ok(pid) = session.cast::<IAudioSessionControl2>().and_then(|s| s.GetProcessId()) {
+                    if pid != 0 {
+                        out.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Browser windows whose title is a meeting site.
+fn meeting_tabs(procs: &std::collections::HashMap<u32, (String, u32)>) -> Vec<(String, &'static str)> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        let list = unsafe { &mut *(lparam as *mut Vec<(u32, String)>) };
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n > 0 {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+                list.push((pid, String::from_utf16_lossy(&buf[..n as usize])));
+            }
+        }
+        1
+    }
+    let mut windows: Vec<(u32, String)> = Vec::new();
+    unsafe { EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM) };
+    let mut out = Vec::new();
+    for (pid, title) in windows {
+        let Some((exe, _)) = procs.get(&pid) else { continue };
+        if is_browser(exe) {
+            if let Some(site) = meeting_site(&title) {
+                if !out.iter().any(|(e, s)| e == exe && *s == site) {
+                    out.push((exe.clone(), site));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn spawn(app: AppHandle) {
     std::thread::Builder::new()
         .name("meeting-detector".into())
         .spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let me = std::process::id();
             let mut prompted: HashSet<String> = HashSet::new();
             let mut last: Vec<MicApp> = Vec::new();
             let mut gone_since: Option<Instant> = None;
+            // When each app started playing sound (cleared when it stops).
+            let mut playing_since: std::collections::HashMap<String, Instant> = Default::default();
+            // The browser running the call being recorded, if it is a browser call.
+            let mut recording_browser: Option<String> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let state = app.state::<AppState>();
@@ -130,29 +344,49 @@ pub fn spawn(app: AppHandle) {
                     let _ = app.emit("mic-apps", &apps);
                     last = apps.clone();
                 }
-                let meeting_apps: Vec<&MicApp> = apps.iter().filter(|a| a.meeting).collect();
-                prompted.retain(|id| meeting_apps.iter().any(|a| &a.id == id));
+                let procs = processes();
+                let now_playing: HashSet<String> = playing_pids()
+                    .into_iter()
+                    .filter(|pid| *pid != me && procs.get(pid).map(|p| p.1) != Some(me))
+                    .filter_map(|pid| app_exe(pid, &procs))
+                    .collect();
+                playing_since.retain(|exe, _| now_playing.contains(exe));
+                for exe in &now_playing {
+                    playing_since.entry(exe.clone()).or_insert_with(Instant::now);
+                }
+                let snap = Snapshot {
+                    mic_exes: apps.iter().map(|a| exe_of(&a.id)).collect(),
+                    mic: apps,
+                    playing: playing_since.iter().filter(|(_, t)| t.elapsed() >= OUTPUT_FOR).map(|(e, _)| e.clone()).collect(),
+                    tabs: meeting_tabs(&procs),
+                };
+                let calls = meetings(&snap);
+                prompted.retain(|key| calls.iter().any(|c| &c.key == key));
 
                 let recording = state.session.lock().unwrap().as_ref().map(|s| s.source_app.clone());
                 match recording {
                     None => {
                         gone_since = None;
+                        recording_browser = None;
                         if !settings.auto_detect {
                             continue;
                         }
-                        let Some(a) = meeting_apps.iter().find(|a| !prompted.contains(&a.id)) else { continue };
-                        prompted.insert(a.id.clone());
+                        let Some(c) = calls.iter().find(|c| !prompted.contains(&c.key)) else { continue };
+                        prompted.insert(c.key.clone());
                         if settings.auto_start {
-                            match crate::start_recording(&app, Some(a.name.clone())) {
-                                Ok(id) => crate::show_prompt(&app, json!({ "kind": "started", "app": a.name, "meetingId": id })),
+                            match crate::start_recording(&app, Some(c.name.clone())) {
+                                Ok(id) => {
+                                    recording_browser = c.browser.clone();
+                                    crate::show_prompt(&app, json!({ "kind": "started", "app": c.name, "meetingId": id }))
+                                }
                                 Err(e) => crate::show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") })),
                             }
                         } else {
-                            crate::show_prompt(&app, json!({ "kind": "detected", "app": a.name }));
+                            crate::show_prompt(&app, json!({ "kind": "detected", "app": c.name }));
                         }
                     }
                     Some(Some(source)) if settings.auto_stop => {
-                        if meeting_apps.iter().any(|a| a.name == source) {
+                        if still_in_call(&source, recording_browser.as_deref(), &snap) {
                             gone_since = None;
                         } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_STOP_AFTER {
                             gone_since = None;
@@ -168,7 +402,69 @@ pub fn spawn(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::classify;
+    use super::{classify, meeting_site, meetings, still_in_call, MicApp, Snapshot};
+
+    fn mic(id: &str) -> MicApp {
+        let (name, meeting) = classify(id);
+        MicApp { id: id.into(), name, meeting }
+    }
+
+    fn snap(mic_keys: &[&str], playing: &[&str], tabs: &[(&str, &'static str)]) -> Snapshot {
+        let mic: Vec<MicApp> = mic_keys.iter().map(|k| mic(k)).collect();
+        Snapshot {
+            mic_exes: mic_keys.iter().map(|k| super::exe_of(k)).collect(),
+            mic,
+            playing: playing.iter().map(|s| s.to_string()).collect(),
+            tabs: tabs.iter().map(|(e, s)| (e.to_string(), *s)).collect(),
+        }
+    }
+
+    #[test]
+    fn recognises_meeting_sites_in_browser_titles() {
+        assert_eq!(meeting_site("Meet – abc-defg-hij - Google Chrome"), Some("Google Meet"));
+        assert_eq!(meeting_site("Meet - abc-defg-hij and 2 more pages - Personal - Microsoft Edge"), Some("Google Meet"));
+        assert_eq!(meeting_site("Zoom Meeting - Google Chrome"), Some("Zoom"));
+        assert_eq!(meeting_site("Meeting with Priya | Microsoft Teams - Microsoft Edge"), Some("Microsoft Teams"));
+        assert_eq!(meeting_site("KISI AUR KAY SATH | NEW SONG - YouTube - Google Chrome"), None);
+        assert_eq!(meeting_site("How to meet deadlines - Google Search"), None);
+    }
+
+    #[test]
+    fn detects_calls_by_microphone_sound_or_meeting_tab() {
+        // Zoom holds the mic.
+        let s = snap(&[r"C:#Users#me#AppData#Roaming#Zoom#bin#Zoom.exe"], &[], &[]);
+        assert_eq!(meetings(&s).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Zoom"]);
+        // Muted in Zoom: no mic, but Zoom keeps playing the call's sound.
+        let s = snap(&[], &["zoom.exe"], &[]);
+        assert_eq!(meetings(&s)[0].name, "Zoom");
+        // Google Meet in Chrome: meeting tab + Chrome holds the mic (or plays sound).
+        let s = snap(&[r"C:#Program Files#Google#Chrome#Application#chrome.exe"], &[], &[("chrome.exe", "Google Meet")]);
+        assert_eq!(meetings(&s)[0].name, "Google Meet");
+        assert_eq!(meetings(&s)[0].browser.as_deref(), Some("chrome.exe"));
+        let s = snap(&[], &["msedge.exe"], &[("msedge.exe", "Microsoft Teams")]);
+        assert_eq!(meetings(&s)[0].name, "Microsoft Teams");
+    }
+
+    #[test]
+    fn music_videos_and_voice_search_are_not_calls() {
+        // YouTube playing in Chrome, no meeting tab.
+        assert!(meetings(&snap(&[], &["chrome.exe"], &[])).is_empty());
+        // Chrome using the mic for voice search, no meeting tab.
+        assert!(meetings(&snap(&[r"C:#Program Files#Google#Chrome#Application#chrome.exe"], &[], &[])).is_empty());
+        // A Meet tab left open but silent and without the mic.
+        assert!(meetings(&snap(&[], &[], &[("chrome.exe", "Google Meet")])).is_empty());
+        // Spotify playing music.
+        assert!(meetings(&snap(&[], &["spotify.exe"], &[])).is_empty());
+    }
+
+    #[test]
+    fn a_browser_call_continues_when_another_tab_is_in_front() {
+        let chrome = r"C:#Program Files#Google#Chrome#Application#chrome.exe";
+        // Meet tab no longer in the title, but Chrome still holds the mic: the call goes on.
+        assert!(still_in_call("Google Meet", Some("chrome.exe"), &snap(&[chrome], &["chrome.exe"], &[])));
+        // Mic released and the tab is gone: the call is over (YouTube still playing doesn't keep it alive).
+        assert!(!still_in_call("Google Meet", Some("chrome.exe"), &snap(&[], &["chrome.exe"], &[])));
+    }
 
     #[test]
     fn classifies_common_apps() {
