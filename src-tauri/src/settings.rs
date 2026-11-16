@@ -81,6 +81,17 @@ pub struct Settings {
     pub hide_from_capture: bool,
     /// Global shortcut that starts/stops notes: "win+alt+m" | "ctrl+alt+m" | "ctrl+shift+m" | "off".
     pub notes_hotkey: String,
+    /// Languages the user speaks (Whisper codes). With "Detect automatically", a transcript in any other script
+    /// is a misdetection or noise: it is transcribed again in the first of these, or dropped.
+    pub my_languages: Vec<String>,
+    /// Names and words spelled the user's way (dictation and meeting transcripts).
+    pub dictionary: Vec<crate::vocab::Word>,
+    /// Spoken phrases that type a saved text.
+    pub snippets: Vec<crate::vocab::Snippet>,
+    /// Alt + Shift + Z types the last dictation again.
+    pub paste_last_shortcut: bool,
+    /// Mute the computer's sound while dictating (not while notes are being taken).
+    pub mute_while_dictating: bool,
     /// See `migrate`.
     pub settings_version: u32,
 }
@@ -110,6 +121,11 @@ impl Default for Settings {
             show_live_transcript: true,
             hide_from_capture: false,
             notes_hotkey: "win+alt+m".into(),
+            my_languages: vec!["en".into(), "hi".into()],
+            dictionary: Vec::new(),
+            snippets: Vec::new(),
+            paste_last_shortcut: true,
+            mute_while_dictating: false,
             settings_version: SETTINGS_VERSION,
         }
     }

@@ -81,8 +81,23 @@ pub fn format_transcript(segs: &[Segment]) -> String {
 }
 
 fn split_parts(text: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
+    // One speaker talking for an hour (a webinar where you stay silent) is a single line: cut it at spaces.
+    let mut lines: Vec<String> = Vec::new();
     for line in text.lines() {
+        let mut rest = line;
+        while rest.len() > PART_CHARS {
+            let mut cut = PART_CHARS;
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let cut = rest[..cut].rfind(' ').filter(|&i| i > PART_CHARS / 2).unwrap_or(cut);
+            lines.push(rest[..cut].to_string());
+            rest = rest[cut..].trim_start();
+        }
+        lines.push(rest.to_string());
+    }
+    let mut parts = vec![String::new()];
+    for line in &lines {
         let cur = parts.last_mut().unwrap();
         if !cur.is_empty() && cur.len() + line.len() > PART_CHARS {
             parts.push(String::new());
@@ -92,6 +107,22 @@ fn split_parts(text: &str) -> Vec<String> {
         cur.push('\n');
     }
     parts
+}
+
+/// Consecutive partial notes grouped so that each group's JSON stays under `PART_CHARS`.
+fn merge_groups(partials: &[Value]) -> Vec<Vec<Value>> {
+    let mut groups: Vec<Vec<Value>> = vec![Vec::new()];
+    let mut size = 0;
+    for p in partials {
+        let len = serde_json::to_string_pretty(p).map(|s| s.len()).unwrap_or(0);
+        if !groups.last().unwrap().is_empty() && size + len > PART_CHARS {
+            groups.push(Vec::new());
+            size = 0;
+        }
+        groups.last_mut().unwrap().push(p.clone());
+        size += len;
+    }
+    groups
 }
 
 pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, model: &str, language: &str) -> Result<()> {
@@ -126,6 +157,27 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
             for (i, p) in parts.iter().enumerate() {
                 let user = format!("This is part {} of {} of a long meeting.\nTranscript:\n{p}", i + 1, parts.len());
                 partials.push(engines.chat_json(model, &system, &user, &schema(), 2_500).await?);
+            }
+            // Very long meetings: merge the partial notes in groups first, so the final merge fits the model.
+            while partials.len() > 2 && serde_json::to_string_pretty(&partials)?.len() > PART_CHARS {
+                let mut merged = Vec::new();
+                for group in merge_groups(&partials) {
+                    if group.len() == 1 {
+                        merged.push(group[0].clone());
+                        continue;
+                    }
+                    let user = format!(
+                        "These are notes for consecutive parts of ONE meeting. Merge them into a single set of notes: \
+                         combine the summaries, keep every distinct key point, decision, homework item and open \
+                         question, and remove duplicates.\n{}",
+                        serde_json::to_string_pretty(&group)?
+                    );
+                    merged.push(engines.chat_json(model, &system, &user, &schema(), 3_000).await?);
+                }
+                if merged.len() == partials.len() {
+                    break;
+                }
+                partials = merged;
             }
             let user = format!(
                 "These are notes for consecutive parts of ONE meeting. Merge them into a single set of notes: \
@@ -162,7 +214,9 @@ pub async fn write_notes(db: &Arc<Db>, engines: &Arc<Engines>, meeting_id: i64, 
     notes["generatedAt"] = json!(chrono::Utc::now().timestamp_millis());
 
     if let Some(title) = notes.get("title").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
-        db.rename(meeting_id, title)?;
+        if !db.title_by_user(meeting_id)? {
+            db.rename(meeting_id, title)?;
+        }
     }
     db.set_notes(meeting_id, &notes)?;
     Ok(())
@@ -322,6 +376,24 @@ mod tests {
         assert_eq!(parts.len(), 4); // 29 lines of 1,001 chars fit in each 30,000-char part
         assert_eq!(parts.concat().lines().count(), 100);
         assert!(parts.iter().all(|p| p.len() <= PART_CHARS + 1_001));
+    }
+
+    /// Found in review: an hour of one speaker is one line, and a part could be any size.
+    #[test]
+    fn one_very_long_line_is_cut_at_spaces() {
+        let line = format!("[00:00] Others: {}", "नमस्ते दुनिया hello ".repeat(5_000));
+        let parts = split_parts(&line);
+        assert!(parts.len() >= 4, "{}", parts.len());
+        assert!(parts.iter().all(|p| p.len() <= PART_CHARS + 1), "{:?}", parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        let words = |s: &str| s.split_whitespace().count();
+        assert_eq!(parts.iter().map(|p| words(p)).sum::<usize>(), words(&line));
+    }
+
+    #[test]
+    fn partial_notes_are_merged_in_groups_that_fit() {
+        let big = json!({ "summary": "s".repeat(12_000) });
+        let groups = merge_groups(&[big.clone(), big.clone(), big.clone(), big.clone(), big]);
+        assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![2, 2, 1]);
     }
 
     /// From a real test run: the model listed every task again under decisions.

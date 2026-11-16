@@ -13,6 +13,9 @@ use winreg::RegKey;
 
 const MIC_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
 const AUTO_STOP_AFTER: Duration = Duration::from_secs(15);
+/// A call that was offered, recorded or stopped is not offered or started again until it has been gone this long
+/// (switching tabs, muting, or the call moving from the microphone signal to the sound signal is not a new call).
+const SUPPRESS_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -215,6 +218,31 @@ pub(crate) fn meetings(s: &Snapshot) -> Vec<Candidate> {
     out
 }
 
+/// Calls that must not be offered or started again, by call name ("Zoom", "Google Meet"), with when each was last
+/// seen missing.
+#[derive(Default)]
+pub(crate) struct Suppressed(std::collections::HashMap<String, Option<Instant>>);
+
+impl Suppressed {
+    pub fn insert(&mut self, name: &str) {
+        self.0.insert(name.to_string(), None);
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    /// Forget calls that have been gone for `SUPPRESS_FOR`.
+    pub fn update(&mut self, calls: &[Candidate], now: Instant) {
+        self.0.retain(|name, gone| {
+            if calls.iter().any(|c| &c.name == name) {
+                *gone = None;
+                true
+            } else {
+                now.duration_since(*gone.get_or_insert(now)) < SUPPRESS_FOR
+            }
+        });
+    }
+}
+
 /// Is the call that is being recorded still going on? A browser call continues while the browser holds the
 /// microphone even if another tab is in front (the title then no longer shows the meeting).
 pub(crate) fn still_in_call(source: &str, browser: Option<&str>, s: &Snapshot) -> bool {
@@ -327,9 +355,12 @@ pub fn spawn(app: AppHandle) {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
             let me = std::process::id();
-            let mut prompted: HashSet<String> = HashSet::new();
+            let mut suppressed = Suppressed::default();
             let mut last: Vec<MicApp> = Vec::new();
             let mut gone_since: Option<Instant> = None;
+            // Auto-stop only after the recorded call has been seen during this recording: a Resume after the call
+            // ended, or notes started by hand, must not stop on their own 15 s later.
+            let mut seen_in_call = false;
             // When each app started playing sound (cleared when it stops).
             let mut playing_since: std::collections::HashMap<String, Instant> = Default::default();
             // The browser running the call being recorded, if it is a browser call.
@@ -361,18 +392,19 @@ pub fn spawn(app: AppHandle) {
                     tabs: meeting_tabs(&procs),
                 };
                 let calls = meetings(&snap);
-                prompted.retain(|key| calls.iter().any(|c| &c.key == key));
+                suppressed.update(&calls, Instant::now());
 
                 let recording = state.session.lock().unwrap().as_ref().map(|s| s.source_app.clone());
                 match recording {
                     None => {
                         gone_since = None;
                         recording_browser = None;
+                        seen_in_call = false;
                         if !settings.auto_detect {
                             continue;
                         }
-                        let Some(c) = calls.iter().find(|c| !prompted.contains(&c.key)) else { continue };
-                        prompted.insert(c.key.clone());
+                        let Some(c) = calls.iter().find(|c| !suppressed.contains(&c.name)) else { continue };
+                        suppressed.insert(&c.name);
                         if settings.auto_start {
                             match crate::start_recording(&app, Some(c.name.clone())) {
                                 Ok(id) => {
@@ -385,15 +417,25 @@ pub fn spawn(app: AppHandle) {
                             crate::show_prompt(&app, json!({ "kind": "detected", "app": c.name }));
                         }
                     }
-                    Some(Some(source)) if settings.auto_stop => {
+                    Some(Some(source)) => {
+                        // Stopping by hand during the call must not restart it.
+                        suppressed.insert(&source);
+                        if recording_browser.is_none() {
+                            // Notes started from the card or by Resume: learn which browser runs the call.
+                            recording_browser = calls.iter().find(|c| c.name == source).and_then(|c| c.browser.clone());
+                        }
                         if still_in_call(&source, recording_browser.as_deref(), &snap) {
+                            seen_in_call = true;
                             gone_since = None;
-                        } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_STOP_AFTER {
+                        } else if settings.auto_stop
+                            && seen_in_call
+                            && gone_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_STOP_AFTER
+                        {
                             gone_since = None;
                             crate::stop_recording(&app);
                         }
                     }
-                    _ => {}
+                    Some(None) => {}
                 }
             }
         })
@@ -402,7 +444,27 @@ pub fn spawn(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, meeting_site, meetings, still_in_call, MicApp, Snapshot};
+    use super::{classify, meeting_site, meetings, still_in_call, MicApp, Snapshot, Suppressed, SUPPRESS_FOR};
+    use std::time::{Duration, Instant};
+
+    /// Found in review: stopping notes and switching tabs (or Meet moving from the mic signal to the sound signal)
+    /// started the same call again within 2 s.
+    #[test]
+    fn a_stopped_call_is_not_started_again_until_it_has_been_gone_a_while() {
+        let meet = meetings(&snap(&[], &["chrome.exe"], &[("chrome.exe", "Google Meet")]));
+        let none = meetings(&snap(&[], &[], &[]));
+        let t0 = Instant::now();
+        let mut s = Suppressed::default();
+        s.insert("Google Meet");
+        s.update(&none, t0); // another tab in front
+        s.update(&none, t0 + Duration::from_secs(20));
+        assert!(s.contains("Google Meet"));
+        s.update(&meet, t0 + Duration::from_secs(30)); // back to the Meet tab: still the same call
+        assert!(s.contains("Google Meet"));
+        s.update(&none, t0 + Duration::from_secs(40));
+        s.update(&none, t0 + Duration::from_secs(40) + SUPPRESS_FOR);
+        assert!(!s.contains("Google Meet"), "a new call later is offered again");
+    }
 
     fn mic(id: &str) -> MicApp {
         let (name, meeting) = classify(id);

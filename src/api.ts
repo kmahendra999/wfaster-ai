@@ -108,7 +108,47 @@ export interface Settings {
   showLiveTranscript: boolean;
   hideFromCapture: boolean;
   notesHotkey: string;
+  /** Languages the user speaks (Whisper codes); other scripts are treated as a misdetection or noise. */
+  myLanguages: string[];
+  dictionary: DictWord[];
+  snippets: Snippet[];
+  /** Alt + Shift + Z types the last dictation again. */
+  pasteLastShortcut: boolean;
+  muteWhileDictating: boolean;
 }
+
+/** A name or word spelled the user's way; `heard` = what speech-to-text writes instead (comma-separated). */
+export interface DictWord {
+  word: string;
+  heard: string;
+}
+
+/** Saying `trigger` types `text`. */
+export interface Snippet {
+  trigger: string;
+  text: string;
+}
+
+/** Languages for "My languages" (Whisper codes). */
+export const LANGUAGES: [string, string][] = [
+  ["en", "English"],
+  ["hi", "Hindi"],
+  ["mr", "Marathi"],
+  ["bn", "Bengali"],
+  ["gu", "Gujarati"],
+  ["pa", "Punjabi"],
+  ["ta", "Tamil"],
+  ["te", "Telugu"],
+  ["kn", "Kannada"],
+  ["ml", "Malayalam"],
+  ["ur", "Urdu"],
+  ["es", "Spanish"],
+  ["fr", "French"],
+  ["de", "German"],
+  ["ar", "Arabic"],
+  ["zh", "Chinese"],
+  ["ja", "Japanese"],
+];
 
 export const NOTES_HOTKEYS: [string, string][] = [
   ["win+alt+m", "Win + Alt + M"],

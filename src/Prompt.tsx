@@ -24,7 +24,8 @@ export default function Prompt() {
       title = "Meeting detected";
       body = `${p.app} is using your microphone. Take notes for this meeting?`;
       actions = [
-        ["Take notes", async () => { close(); try { const id = await api.start(p.app); api.openMeeting(id); } catch (e) { setP({ kind: "error", message: String(e) }); } }, true],
+        // The card stays up until notes have started, so a failure (missing model, busy microphone) is shown on it.
+        ["Take notes", async () => { try { const id = await api.start(p.app); close(); api.openMeeting(id); } catch (e) { setP({ kind: "error", message: String(e) }); } }, true],
         ["Not now", close, false],
       ];
       break;

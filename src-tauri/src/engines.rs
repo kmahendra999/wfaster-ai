@@ -17,6 +17,10 @@ use tauri::AppHandle;
 use tokio::sync::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The engines use every core while they load and work. Below normal priority they only take what is spare:
+/// the call app, the user's typing and wfaster's keyboard hook never wait for them (a starved hook made
+/// Windows skip it for ~30 s after start-up, so the dictation key did nothing and Caps Lock toggled).
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 struct Server {
     child: Child,
@@ -148,7 +152,7 @@ impl Engines {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
             .spawn()
             .with_context(|| format!("starting {}", exe.display()))?;
         assign_to_job(&child);
@@ -220,6 +224,31 @@ impl Engines {
             bail!("speech engine error {status}: {body}");
         }
         Ok(body.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string())
+    }
+
+    /// `transcribe`, guarded: a transcript in a script none of the user's languages uses (Whisper guessed the
+    /// language wrong, or turned noise into broken characters) is transcribed again in the user's first language
+    /// when the language was detected automatically. `None` if it is still not in the user's languages.
+    pub async fn transcribe_checked(
+        &self,
+        model_file: &str,
+        samples: &[f32],
+        language: &str,
+        prompt: &str,
+        my_languages: &[String],
+    ) -> Result<Option<String>> {
+        let allowed = crate::vocab::allowed_languages(my_languages, language);
+        let text = self.transcribe(model_file, samples, language, prompt).await?;
+        if !crate::vocab::foreign_script(&text, &allowed) {
+            return Ok(Some(text));
+        }
+        if language == "auto" {
+            let again = self.transcribe(model_file, samples, &allowed[0], prompt).await?;
+            if !crate::vocab::foreign_script(&again, &allowed) {
+                return Ok(Some(again));
+            }
+        }
+        Ok(None)
     }
 
     /// Start (or reuse) a llama-server for this role and model; returns its port.

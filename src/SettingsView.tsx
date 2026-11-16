@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, codeToVk, HOTKEYS, hotkeyLabel, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, codeToVk, HOTKEYS, hotkeyLabel, LANGUAGES, MAX_LENGTHS, NOTES_HOTKEYS, type ModelsInfo, type Settings, type Status } from "./api";
 import { checkForUpdates } from "./updates";
 import ModelDownload from "./ModelDownload";
 
@@ -34,6 +34,9 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
   const [models, setModels] = useState<ModelsInfo | null>(null);
   const [updating, setUpdating] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
+  // Leaving Settings while "Record a key" waits must not keep swallowing keys.
+  const stopCapture = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopCapture.current?.(), []);
 
   useEffect(() => {
     api.settings().then(setS);
@@ -64,12 +67,16 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
     const order: number[] = [];
     let finished = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = async (keys: number[] | null) => {
-      if (finished) return;
+    const detach = () => {
       finished = true;
       clearTimeout(timer);
       window.removeEventListener("keydown", down, true);
       window.removeEventListener("keyup", up, true);
+      stopCapture.current = null;
+    };
+    const finish = async (keys: number[] | null) => {
+      if (finished) return;
+      detach();
       setCapturing(false);
       if (!keys?.length) {
         onToast("No key recorded. Click “Record a key…” and hold the key you want.");
@@ -103,6 +110,7 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
     window.addEventListener("keydown", down, true);
     window.addEventListener("keyup", up, true);
     timer = setTimeout(() => finish(null), 15_000);
+    stopCapture.current = detach;
   };
 
   const whisperFiles = models?.files.filter((f) => f.name.toLowerCase().endsWith(".bin")) ?? [];
@@ -159,13 +167,21 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
         </div>
         <Toggle k="dictationCleanup" label="Fix grammar and remove filler words" hint="Uses a small local AI model. Turn off for the raw transcript (slightly faster)." />
         <Select k="dictationModel" label="Grammar model" options={llmFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} />
+        <Toggle k="pasteLastShortcut" label="Alt + Shift + Z types the last dictation again" hint="Handy when the text went into the wrong window." />
+        <Toggle k="muteWhileDictating" label="Mute audio while dictating" hint="Silences music and videos while you hold the key, then turns the sound back on. Not while notes are being taken." />
+        <div className="row">
+          <span>
+            <span className="row-label">Dictionary and snippets</span>
+            <span className="row-hint">Names spelled your way, and phrases that type saved text. On the Dictation page.</span>
+          </span>
+        </div>
       </section>
 
       <section className="card">
         <h2>Notetaker</h2>
-        <Toggle k="autoDetect" label="Detect meetings automatically" hint="When Zoom, Teams, Slack, WhatsApp or a browser call starts using your microphone." />
+        <Toggle k="autoDetect" label="Detect meetings automatically" hint="When a call app (Zoom, Teams, Slack, WhatsApp, ...) uses the microphone or plays call sound, or a browser tab is in Google Meet, Zoom or Teams." />
         <Toggle k="autoStart" label="Start notes without asking" hint="On: notes start as soon as a call is detected (Zoom, Teams, Google Meet, ... by microphone, call sound or meeting tab) and the summary is written when it ends. Off: a small card asks first. Tell people before you record them." />
-        <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the meeting app releases the microphone, then writes the notes." />
+        <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the call ends (the app releases the microphone and stops playing call sound), then writes the summary." />
         <label className="row">
           <span>
             <span className="row-label">Maximum recording length</span>
@@ -196,6 +212,33 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Transcription</h2>
         <Select k="language" label="Spoken language" options={LANGS} hint="Detect automatically handles meetings that mix Hindi and English. Picking one language makes live transcription about 2× faster." />
+        <div className="row lang-row">
+          <span>
+            <span className="row-label">My languages</span>
+            <span className="row-hint">
+              The languages you speak. When speech-to-text writes something in another script (a wrong guess, or noise), wfaster
+              listens again in {LANGUAGES.find(([c]) => c === s.myLanguages[0])?.[1] ?? "English"} instead of typing it.
+            </span>
+          </span>
+          <span className="lang-chips">
+            {LANGUAGES.map(([code, name]) => {
+              const on = s.myLanguages.includes(code);
+              return (
+                <button
+                  key={code}
+                  aria-pressed={on}
+                  onClick={() => {
+                    const next = on ? s.myLanguages.filter((c) => c !== code) : [...s.myLanguages, code];
+                    if (next.length === 0) return onToast("Keep at least one language.");
+                    update({ myLanguages: next });
+                  }}
+                >
+                  {name}
+                </button>
+              );
+            })}
+          </span>
+        </div>
         <Select k="liveModel" label="Live transcript model" options={whisperFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} hint="Smaller is faster. small-q5_1 keeps up in real time on most PCs." />
         <Select k="refineModel" label="“Improve transcript” model" options={whisperFiles.map((f) => [f.name, `${f.name} (${size(f.size)})`])} hint="Used after the meeting for a more accurate transcript." />
         <Toggle k="autoRefine" label="Improve every transcript automatically" hint="Slower: runs the accurate model after each meeting before writing notes." />
@@ -229,8 +272,8 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
       <section className="card">
         <h2>Privacy & updates</h2>
         <p className="row-hint">
-          wfaster works completely offline. Audio, transcripts and notes never leave this computer. It only connects to the internet when you
-          click Download models (once, after installing) or Check for updates.
+          wfaster works completely offline. Audio, transcripts, dictations and notes never leave this computer. It only connects to the
+          internet when you click Download models (once, after installing) or Check for updates.
         </p>
         <Toggle k="autoCheckUpdates" label="Check for updates when wfaster starts" hint="Off by default." />
         <div className="row">

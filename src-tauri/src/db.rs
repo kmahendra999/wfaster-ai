@@ -101,7 +101,11 @@ const MEETING_COLS: &str = "id, title, app, started_at, ended_at, status, notes_
     (SELECT COUNT(*) FROM segments s WHERE s.meeting_id = meetings.id AND s.pass = 'refined'), user_notes";
 
 /// Columns added after the first release; existing databases get them on open.
-const MIGRATIONS: &[(&str, &str)] = &[("user_notes", "ALTER TABLE meetings ADD COLUMN user_notes TEXT NOT NULL DEFAULT ''")];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("user_notes", "ALTER TABLE meetings ADD COLUMN user_notes TEXT NOT NULL DEFAULT ''"),
+    // 1 once the user renamed the meeting: rewriting the notes then keeps their title.
+    ("title_by_user", "ALTER TABLE meetings ADD COLUMN title_by_user INTEGER NOT NULL DEFAULT 0"),
+];
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -118,9 +122,9 @@ impl Db {
                 conn.execute(sql, [])?;
             }
         }
-        // Anything still "in progress" was interrupted by an app exit or crash.
+        // Anything still "in progress" was interrupted by an app exit or crash; `take_interrupted` finishes them.
         conn.execute(
-            "UPDATE meetings SET status = 'stopped', ended_at = COALESCE(ended_at, \
+            "UPDATE meetings SET status = 'stopped', error = 'interrupted', ended_at = COALESCE(ended_at, \
              started_at + COALESCE((SELECT MAX(end_ms) FROM segments s WHERE s.meeting_id = meetings.id), 0)) \
              WHERE status IN ('recording', 'transcribing', 'summarizing', 'refining')",
             [],
@@ -165,6 +169,41 @@ impl Db {
     }
 
     /// Resume: the meeting is recording again until the next stop.
+    /// Meetings whose notes were never written because wfaster quit or crashed during or right after them.
+    pub fn take_interrupted(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let ids = c
+            .prepare("SELECT id FROM meetings WHERE status = 'stopped' AND error = 'interrupted' ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        c.execute("UPDATE meetings SET error = NULL WHERE status = 'stopped' AND error = 'interrupted'", [])?;
+        Ok(ids)
+    }
+
+    /// Resume after "Improve transcript": the improved transcript becomes the one new speech is added to (new
+    /// lines are live lines, and a meeting with improved lines would otherwise only ever show those).
+    pub fn promote_refined(&self, id: i64) -> Result<()> {
+        let c = self.conn();
+        let refined: i64 =
+            c.query_row("SELECT COUNT(*) FROM segments WHERE meeting_id = ?1 AND pass = 'refined'", params![id], |r| r.get(0))?;
+        if refined > 0 {
+            c.execute("DELETE FROM segments WHERE meeting_id = ?1 AND pass = 'live'", params![id])?;
+            c.execute("UPDATE segments SET pass = 'live' WHERE meeting_id = ?1 AND pass = 'refined'", params![id])?;
+        }
+        Ok(())
+    }
+
+    /// The user's own title (from the meeting page): kept when the notes are written again.
+    pub fn rename_by_user(&self, id: i64, title: &str) -> Result<()> {
+        self.conn().execute("UPDATE meetings SET title = ?2, title_by_user = 1 WHERE id = ?1", params![id, title])?;
+        Ok(())
+    }
+
+    pub fn title_by_user(&self, id: i64) -> Result<bool> {
+        let v: i64 = self.conn().query_row("SELECT title_by_user FROM meetings WHERE id = ?1", params![id], |r| r.get(0))?;
+        Ok(v != 0)
+    }
+
     pub fn reopen(&self, id: i64) -> Result<()> {
         self.conn().execute("UPDATE meetings SET status = 'recording', ended_at = NULL, error = NULL WHERE id = ?1", params![id])?;
         Ok(())
@@ -176,7 +215,9 @@ impl Db {
         let like = format!("%{escaped}%");
         let c = self.conn();
         let mut st = c.prepare(
-            "SELECT id FROM meetings m WHERE m.title LIKE ?1 ESCAPE '\\' OR m.notes_json LIKE ?1 ESCAPE '\\' \
+            "SELECT id FROM meetings m WHERE m.title LIKE ?1 ESCAPE '\\' \
+             OR EXISTS (SELECT 1 FROM json_tree(m.notes_json) j WHERE j.type = 'text' \
+                        AND j.key NOT IN ('transcriptPass', 'model') AND j.value LIKE ?1 ESCAPE '\\') \
              OR m.user_notes LIKE ?1 ESCAPE '\\' \
              OR EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id = m.id AND s.text LIKE ?1 ESCAPE '\\') \
              ORDER BY m.started_at DESC",
@@ -393,6 +434,63 @@ mod tests {
         db.update_segment_text(seg.id, "hello world").unwrap();
         assert_eq!(db.segments(id, None).unwrap()[0].text, "hello world");
         assert_eq!(db.segment_meeting(seg.id).unwrap(), Some(id));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Found in review: after "Improve transcript", Resume added live lines that were never shown or summarised.
+    #[test]
+    fn resume_continues_from_the_improved_transcript() {
+        let (path, db) = temp_db("promote");
+        let id = db.create_meeting("Standup", None, 1).unwrap();
+        db.add_segment(id, "me", "live", 0, 1_000, "helo").unwrap();
+        db.add_segment(id, "me", "refined", 0, 1_000, "hello").unwrap();
+        db.promote_refined(id).unwrap();
+        db.add_segment(id, "me", "live", 2_000, 3_000, "new words").unwrap();
+        let texts: Vec<String> = db.segments(id, None).unwrap().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, vec!["hello", "new words"]);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn meetings_cut_short_by_a_quit_are_found_once_at_the_next_start() {
+        let (path, db) = temp_db("interrupted");
+        let id = db.create_meeting("Standup", None, 1).unwrap();
+        db.set_status(id, "transcribing", None).unwrap();
+        let done = db.create_meeting("Done", None, 1).unwrap();
+        db.set_status(done, "done", None).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.take_interrupted().unwrap(), vec![id]);
+        assert!(db.take_interrupted().unwrap().is_empty());
+        assert_eq!(db.get_meeting(id).unwrap().unwrap().error, None);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_title_the_user_typed_is_remembered() {
+        let (path, db) = temp_db("title");
+        let id = db.create_meeting("Zoom meeting", Some("Zoom"), 1).unwrap();
+        db.rename(id, "Weekly sync").unwrap();
+        assert!(!db.title_by_user(id).unwrap());
+        db.rename_by_user(id, "Budget review").unwrap();
+        assert!(db.title_by_user(id).unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Found in review: searching "homework" or "summary" matched every meeting through the JSON keys.
+    #[test]
+    fn search_looks_at_note_text_not_json_keys() {
+        let (path, db) = temp_db("search-json");
+        let id = db.create_meeting("Standup", None, 1).unwrap();
+        db.set_notes(id, &serde_json::json!({ "summary": "Budget approved", "homework": [{ "task": "Send the deck", "owner": "Priya" }], "model": "qwen" })).unwrap();
+        assert_eq!(db.search_meetings("budget").unwrap(), vec![id]);
+        assert_eq!(db.search_meetings("priya").unwrap(), vec![id]);
+        assert!(db.search_meetings("homework").unwrap().is_empty());
+        assert!(db.search_meetings("qwen").unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

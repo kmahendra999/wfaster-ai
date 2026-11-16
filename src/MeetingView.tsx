@@ -234,7 +234,7 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
               <button
                 className="ghost danger-text"
                 onClick={() => {
-                  if (confirm("Delete this meeting, its transcript and recording? This cannot be undone.")) act(() => api.deleteMeeting(id)).then(onDeleted);
+                  if (confirm("Delete this meeting, its transcript and recording? This cannot be undone.")) api.deleteMeeting(id).then(onDeleted, (e) => onToast(String(e)));
                 }}
               >
                 Delete

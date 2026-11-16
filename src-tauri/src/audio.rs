@@ -309,7 +309,16 @@ impl Chunker {
                 }
                 i += FRAME;
             }
+            // The speech after the cut stays in the buffer for the next chunk: count it as speech already, or the
+            // "no speech yet" trim below would throw it away on the next quiet frame (up to 5 s of words lost).
+            let threshold = (noise * 3.0).max(0.006);
+            let tail_speech = self.buf[best.min(self.buf.len())..]
+                .chunks(FRAME)
+                .filter(|f| (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).sqrt() > threshold)
+                .count() as u32;
+            self.speech_frames = self.speech_frames.saturating_sub(tail_speech);
             self.emit(best, out);
+            self.speech_frames = tail_speech;
         }
     }
 
@@ -407,5 +416,27 @@ mod tests {
         assert!(!out.is_empty());
         assert!(out[0].samples.len() <= MAX_CHUNK);
         assert!(out[0].samples.len() >= RATE * 20, "cut too early: {}", out[0].samples.len());
+    }
+
+    /// Found in review: after a forced cut, the words already after the cut were dropped on the next quiet frame.
+    #[test]
+    fn chunker_keeps_every_word_across_forced_cuts() {
+        let mut c = Chunker::default();
+        let mut out = Vec::new();
+        c.feed(&vec![0.0; 16_000], &mut out);
+        let total_ms = 120 * 500;
+        for _ in 0..120 {
+            c.feed(&tone(400, 0.2), &mut out);
+            c.feed(&vec![0.0; 1_600], &mut out);
+        }
+        c.flush(&mut out);
+        assert!(out.len() >= 2, "{}", out.len());
+        // The chunks follow each other without holes (up to the 300 ms kept before speech).
+        for w in out.windows(2) {
+            let end = w[0].start_ms + (w[0].samples.len() / 16) as i64;
+            assert!(w[1].start_ms - end <= 300, "hole of {} ms", w[1].start_ms - end);
+        }
+        let covered: usize = out.iter().map(|ch| ch.samples.len() / 16).sum();
+        assert!(covered + 500 >= total_ms, "only {covered} of {total_ms} ms kept");
     }
 }

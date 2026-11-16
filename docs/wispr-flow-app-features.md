@@ -27,10 +27,10 @@ The **Ours** column says how wfaster covers each feature **offline**:
 | Element | What it does | Ours |
 |---|---|---|
 | Hold-to-talk | Hold a key (here **Caps Lock**) and speak; text is pasted at the cursor in any app | Later (phase after Notetaker) |
-| Paste last transcript | **Alt+Shift+Z** pastes the last dictation again | Later |
+| Paste last transcript | **Alt+Shift+Z** pastes the last dictation again | **Done (0.1.3)**, on/off in Settings |
 | Banner | "Make Flow sound like you — set up writing styles per app — Start now" | Later |
-| History (Today / Yesterday …) | Each item: time, text, **Play audio**, **Copy transcript**, **Send feedback**, **More options**; dismissed items show "This transcription was dismissed — Recover"; **Search past transcripts** | Later |
-| Stats card | Total words, wpm, day streak | Later |
+| History (Today / Yesterday …) | Each item: time, text, **Play audio**, **Copy transcript**, **Send feedback**, **More options**; dismissed items show "This transcription was dismissed — Recover"; **Search past transcripts** | Done: history, copy, delete; **search (0.1.3)**. Later: play audio |
+| Stats card | Total words, wpm, day streak | Done: words, **words per minute (0.1.3)**, minutes, count |
 | Weekly limit card | "0 words left — weekly dictation limit, resets Sunday — Upgrade to Pro" (limits apply to dictation only, not Notetaker) | **Skip — unlimited** |
 | Voice Profile card | "Voice Profile Unlocked — Create report" | Later (local stats only) |
 
@@ -74,14 +74,15 @@ The **Ours** column says how wfaster covers each feature **offline**:
 
 | Element | What it does | Ours |
 |---|---|---|
-| Actions | Import, Add new, Search vocabulary, Sort by | Later; MVP uses dictionary words as Whisper prompt for meetings |
+| Actions | Import, Add new, Search vocabulary, Sort by | **Done (0.1.3)**: Dictation › Dictionary tab, Add / Remove; words go to Whisper as a prompt (dictation and meetings) |
 | Tabs | All, Personal, Shared with team | All only |
-| Entries | Plain words/names, or replacements ("btw → by the way"); ✨ marks words learned automatically from corrections; suggested names to add | Later |
+| Entries | Plain words/names, or replacements ("btw → by the way"); ✨ marks words learned automatically from corrections; suggested names to add | **Done (0.1.3)**: word + "heard as" replacements, applied to dictations and meeting transcripts. Later: learn from corrections |
 
 ## 7. Snippets
 
 Trigger phrase → expansion (e.g. "my LinkedIn" → URL, "intro email" → text, "rewrite prompt" → prompt). Import, Add new,
-search, sort, Personal / Shared with team. **Ours:** Later (with dictation).
+search, sort, Personal / Shared with team. **Ours: Done (0.1.3)**: Dictation › Snippets tab; a dictation that is only the
+trigger types exactly the saved text, a trigger inside a sentence is replaced in place.
 
 ## 8. Style
 
@@ -109,8 +110,8 @@ footer shows version and "Up to date; check again?".
 
 | Page | Options | Ours |
 |---|---|---|
-| General | Shortcut (hold key + speak, Change), Microphone (Auto-detect / pick), My languages (multi-select, e.g. English · Hinglish), App language, Theme | MVP: microphone, languages, theme. Later: shortcut |
-| System | Launch at login; Show Flow Bar at all times; Dictation & notification sounds; **Mute all audio while dictating**; notifications (Suggestions, Announcements, Milestones); Scratchpad open behaviour; Auto-add to dictionary; Creator mode; Reset & restart | MVP: launch at login, sounds. Later: the rest |
+| General | Shortcut (hold key + speak, Change), Microphone (Auto-detect / pick), My languages (multi-select, e.g. English · Hinglish), App language, Theme | Done: shortcut (presets + record a key), **My languages (0.1.3**: a transcript in another script is re-heard in your first language or dropped). Later: microphone pick |
+| System | Launch at login; Show Flow Bar at all times; Dictation & notification sounds; **Mute all audio while dictating**; notifications (Suggestions, Announcements, Milestones); Scratchpad open behaviour; Auto-add to dictionary; Creator mode; Reset & restart | Done: launch at login, **mute audio while dictating (0.1.3**, off by default, never during notes). Later: the rest |
 | **Notetaker** | Notify before scheduled meetings; **Automatically detect any call** (asks to start a note when you join a call); **Start Notetaker automatically**; **Maximum recording length** (3 hours, warns shortly before); **Stop Notetaker when a call ends**; Don't show Notepad/Flow Bar in screen capture; Notepad view (side by side); shortcut **Win+Alt+M** to start notes; **Show live transcript**; consent: calendar notice, post consent notice in meeting chat; sharing defaults, auto-share; **Import** past meeting notes | MVP: auto-detect, auto-start, auto-stop, max length, live transcript on/off, shortcut, hide from screen capture, consent reminder. Skip: calendar, sharing, import |
 | Vibe coding | Variable recognition in VS Code/Cursor/Devin; file tagging in Cursor/Devin chat | Later |
 | Connectors | Google Calendar, Outlook Calendar, Slack, Gmail, Notion (context for summaries and briefs) | **Skip (online)** |

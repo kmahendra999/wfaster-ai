@@ -67,11 +67,43 @@ impl TrackState {
     }
 }
 
+/// A WAV whose header was never finished (wfaster was closed, crashed or updated while recording) says it holds
+/// less audio than the file does: fix the RIFF and data sizes from the file length. Returns false if the file is
+/// not a WAV.
+pub fn repair_wav(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    let mut head = vec![0u8; 512.min(len as usize)];
+    if f.read_exact(&mut head).is_err() || head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut off = 12usize;
+    while off + 8 <= head.len() {
+        let size = u32::from_le_bytes([head[off + 4], head[off + 5], head[off + 6], head[off + 7]]) as u64;
+        if &head[off..off + 4] == b"data" {
+            let data_start = off as u64 + 8;
+            let actual = (len.saturating_sub(data_start) & !1).min(u32::MAX as u64);
+            if actual == size {
+                return true;
+            }
+            let riff = ((data_start + actual - 8).min(u32::MAX as u64) as u32).to_le_bytes();
+            let ok = f.seek(SeekFrom::Start(4)).and_then(|_| f.write_all(&riff)).is_ok()
+                && f.seek(SeekFrom::Start(off as u64 + 4)).and_then(|_| f.write_all(&(actual as u32).to_le_bytes())).is_ok();
+            return ok && f.flush().is_ok();
+        }
+        off += 8 + size as usize + (size as usize & 1);
+    }
+    false
+}
+
 /// Length of the saved recording on the meeting timeline (the longer of the two tracks), in ms.
 pub fn recorded_ms(app: &AppHandle, meeting_id: i64) -> Option<i64> {
     [Track::Me, Track::Others]
         .into_iter()
-        .filter_map(|t| hound::WavReader::open(wav_path(app, meeting_id, t)).ok())
+        .map(|t| wav_path(app, meeting_id, t))
+        .filter(|p| p.is_file() && repair_wav(p))
+        .filter_map(|p| hound::WavReader::open(p).ok())
         .map(|r| r.duration() as i64 / 16)
         .max()
 }
@@ -81,7 +113,7 @@ pub fn recorded_ms(app: &AppHandle, meeting_id: i64) -> Option<i64> {
 fn open_wav(path: &PathBuf, offset_ms: i64) -> Option<Wav> {
     let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
     let target = (offset_ms.max(0) as u64) * 16;
-    let (mut w, have) = if offset_ms > 0 && path.is_file() {
+    let (mut w, have) = if offset_ms > 0 && path.is_file() && repair_wav(path) {
         let have = hound::WavReader::open(path).map(|r| r.duration() as u64).unwrap_or(0);
         (hound::WavWriter::append(path).ok()?, have)
     } else {
@@ -121,6 +153,7 @@ impl Session {
             .collect();
         let t0 = Instant::now();
         let proc = std::thread::Builder::new().name("recorder".into()).spawn(move || {
+            let mut flushed = Instant::now();
             let send = |track: Track, chunks: Vec<Chunk>| {
                 for mut chunk in chunks {
                     chunk.start_ms += offset_ms;
@@ -148,6 +181,15 @@ impl Session {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                // Keep the WAV headers current, so a crash or forced close loses seconds, not the recording.
+                if flushed.elapsed() >= Duration::from_secs(5) {
+                    flushed = Instant::now();
+                    for ts in tracks.iter_mut() {
+                        if let Some(w) = ts.wav.as_mut() {
+                            let _ = w.flush();
+                        }
+                    }
                 }
                 // A track that went quiet: advance it with silence so pending speech gets emitted promptly.
                 for ts in tracks.iter_mut() {
@@ -288,16 +330,19 @@ pub fn spawn_live_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
             let state = app.state::<AppState>();
             match job {
                 LiveJob::Chunk { meeting_id, track, chunk } => {
-                    let (model, lang) = {
+                    let (model, lang, langs, words_list) = {
                         let s = state.settings.read().unwrap();
-                        (s.live_model.clone(), s.language.clone())
+                        (s.live_model.clone(), s.language.clone(), s.my_languages.clone(), s.dictionary.clone())
                     };
-                    let prompt = context.get(&(meeting_id, track.key())).cloned().unwrap_or_default();
-                    let res = state.engines.transcribe(&model, &chunk.samples, &lang, &prompt).await;
+                    let glossary = crate::vocab::whisper_prompt(&words_list);
+                    let previous = context.get(&(meeting_id, track.key())).cloned().unwrap_or_default();
+                    let prompt = format!("{glossary} {previous}").trim().to_string();
+                    let res = state.engines.transcribe_checked(&model, &chunk.samples, &lang, &prompt, &langs).await;
                     state.backlog.fetch_sub(1, Ordering::SeqCst);
                     match res {
                         Ok(text) => {
-                            if let Some(text) = clean_text(&text, chunk.speech_ms) {
+                            let text = text.filter(|t| !crate::vocab::echoes_prompt(t, &glossary)).unwrap_or_default();
+                            if let Some(text) = clean_text(&text, chunk.speech_ms).map(|t| crate::vocab::apply_words(&t, &words_list)) {
                                 let end_ms = chunk.start_ms + (chunk.samples.len() / 16) as i64;
                                 let start_ms = chunk.start_ms;
                                 let w = words(&text);
@@ -375,17 +420,22 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
             if db.get_meeting(id).ok().flatten().is_none() {
                 continue; // deleted meanwhile
             }
+            let exists = |db: &Arc<Db>| db.get_meeting(id).ok().flatten().is_some();
             if refine {
                 let _ = db.set_status(id, "refining", None);
                 emit_meeting(&app, id);
-                if let Err(e) = refine_transcript(&app, &db, &engines, id, &settings.refine_model, &settings.language).await {
+                if let Err(e) = refine_transcript(&app, &db, &engines, id, &settings).await {
                     eprintln!("refine failed: {e:#}");
                     let _ = app.emit("engine-error", format!("Improve transcript failed: {e:#}"));
                 }
             }
+            if !exists(&db) {
+                continue; // deleted while its transcript was improved
+            }
             let _ = db.set_status(id, "summarizing", None);
             emit_meeting(&app, id);
             match summarize::write_notes(&db, &engines, id, &settings.llm_model, &settings.notes_language).await {
+                Ok(()) if !exists(&db) => continue, // deleted while the notes were written
                 Ok(()) => {
                     let _ = db.set_status(id, "done", None);
                     crate::notify_notes_ready(&app, id);
@@ -409,11 +459,13 @@ fn read_wav(path: &PathBuf) -> Result<Vec<f32>> {
 }
 
 /// Second pass over the saved recordings with the more accurate model; replaces the live transcript.
-async fn refine_transcript(app: &AppHandle, db: &Arc<Db>, engines: &Arc<Engines>, id: i64, model: &str, lang: &str) -> Result<()> {
+async fn refine_transcript(app: &AppHandle, db: &Arc<Db>, engines: &Arc<Engines>, id: i64, settings: &crate::settings::Settings) -> Result<()> {
+    let (model, lang, langs, words_list) = (&settings.refine_model, &settings.language, &settings.my_languages, &settings.dictionary);
+    let glossary = crate::vocab::whisper_prompt(words_list);
     let mut jobs: Vec<(Track, Chunk)> = Vec::new();
     for track in [Track::Me, Track::Others] {
         let path = wav_path(app, id, track);
-        if !path.is_file() {
+        if !path.is_file() || !repair_wav(&path) {
             continue;
         }
         let samples = read_wav(&path)?;
@@ -432,9 +484,11 @@ async fn refine_transcript(app: &AppHandle, db: &Arc<Db>, engines: &Arc<Engines>
     let mut segs: Vec<(Track, i64, i64, String)> = Vec::new();
     let mut prompts: std::collections::HashMap<&'static str, String> = Default::default();
     for (i, (track, ch)) in jobs.into_iter().enumerate() {
-        let prompt = prompts.get(track.key()).cloned().unwrap_or_default();
-        let text = engines.transcribe(model, &ch.samples, lang, &prompt).await?;
-        if let Some(text) = clean_text(&text, ch.speech_ms) {
+        let previous = prompts.get(track.key()).cloned().unwrap_or_default();
+        let prompt = format!("{glossary} {previous}").trim().to_string();
+        let text = engines.transcribe_checked(model, &ch.samples, lang, &prompt, &langs).await?;
+        let text = text.filter(|t| !crate::vocab::echoes_prompt(t, &glossary)).unwrap_or_default();
+        if let Some(text) = clean_text(&text, ch.speech_ms).map(|t| crate::vocab::apply_words(&t, &words_list)) {
             let end = ch.start_ms + (ch.samples.len() / 16) as i64;
             prompts.insert(track.key(), text.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect());
             segs.push((track, ch.start_ms, end, text));
@@ -455,6 +509,36 @@ pub fn backlog_counter() -> Arc<AtomicUsize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found in review: a recording cut off by a crash kept a header saying "0 samples", so it could not be read
+    /// and Resume wrote silence over it.
+    #[test]
+    fn a_wav_left_unfinished_by_a_crash_is_repaired() {
+        let dir = std::env::temp_dir().join(format!("wfaster-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-me.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..16_000 {
+            w.write_sample((i % 100) as i16).unwrap();
+        }
+        w.flush().unwrap(); // the last header update before the crash
+        std::mem::forget(w); // a crash: no finalize
+        let len_before = hound::WavReader::open(&path).unwrap().duration();
+        assert_eq!(len_before, 16_000);
+        // Simulate the audio that did reach the disk after the last header update.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[7u8, 0].repeat(8_000)).unwrap();
+        }
+        assert!(repair_wav(&path));
+        assert_eq!(hound::WavReader::open(&path).unwrap().duration(), 24_000);
+        assert!(repair_wav(&path), "an intact file stays as it is");
+        assert_eq!(hound::WavReader::open(&path).unwrap().duration(), 24_000);
+        assert!(!repair_wav(&dir.join("missing.wav")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Resume appends to the saved recording, padded with silence so it lines up with the transcript.
     #[test]

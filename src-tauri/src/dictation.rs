@@ -4,6 +4,7 @@
 //! While holding, Space switches to hands-free (press the hotkey again to finish); Esc cancels.
 use crate::audio::{self, Track};
 use crate::engines::LlmRole;
+use crate::vocab;
 use crate::AppState;
 use anyhow::Result;
 use serde_json::json;
@@ -27,6 +28,8 @@ enum Ev {
     Other,
     /// The start/stop-notes shortcut (e.g. Win + Alt + M) was pressed.
     Notes,
+    /// Alt + Shift + Z: type the last dictation again.
+    PasteLast,
 }
 
 static TX: OnceLock<Mutex<mpsc::Sender<Ev>>> = OnceLock::new();
@@ -239,6 +242,37 @@ fn handle_notes_key(vk: u32, msg: u32) -> bool {
     true
 }
 
+/// Alt + Shift + Z types the last dictation again (when it went into the wrong window, or was lost).
+static PASTE_LAST_ON: AtomicBool = AtomicBool::new(true);
+/// Z is held as part of Alt + Shift + Z (ignore auto-repeat, swallow the key-up).
+static PASTE_Z_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_paste_last(on: bool) {
+    PASTE_LAST_ON.store(on, Ordering::SeqCst);
+}
+
+/// Returns true to swallow the key. Fires once per press of Alt + Shift + Z.
+fn handle_paste_last_key(vk: u32, msg: u32) -> bool {
+    if vk != b'Z' as u32 || !PASTE_LAST_ON.load(Ordering::SeqCst) {
+        return false;
+    }
+    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if !down {
+        return PASTE_Z_HELD.swap(false, Ordering::SeqCst);
+    }
+    let held = |k: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(k as i32) as u16) & 0x8000 != 0 };
+    if !held(VK_MENU) || !held(VK_SHIFT) || held(VK_CONTROL) || held(VK_LWIN) || held(VK_RWIN) {
+        return false;
+    }
+    if !PASTE_Z_HELD.swap(true, Ordering::SeqCst) {
+        // The app never sees the Z: a harmless dummy key stops Windows treating the lone Alt + Shift as "open the
+        // menu bar" or "switch keyboard language" when they are released.
+        send_keys(&[key(0xE8, false), key(0xE8, true)]);
+        send(Ev::PasteLast);
+    }
+    true
+}
+
 // ---------------------------------------------------------------- diagnostics log
 //
 // %LOCALAPPDATA%\com.wfaster.app\logs\keyboard.log: whether the keyboard hook installed and which dictation
@@ -429,7 +463,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let msg = wparam as u32;
         let ours = kb.dwExtraInfo == INJECT_MARK;
         // The shortcuts also accept simulated presses (remappers, macro tools, tests) except wfaster's own keystrokes.
-        if !ours && handle_notes_key(kb.vkCode, msg) {
+        if !ours && (handle_notes_key(kb.vkCode, msg) || handle_paste_last_key(kb.vkCode, msg)) {
             return 1;
         }
         let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -448,6 +482,10 @@ fn spawn_hook() {
     std::thread::Builder::new()
         .name("dictation-hotkey".into())
         .spawn(|| unsafe {
+            // Windows skips a low-level hook that does not answer within a fraction of a second: keep this thread
+            // ahead of everything else (each key takes it microseconds).
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             let hmod = GetModuleHandleW(std::ptr::null());
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0);
             if hook.is_null() {
@@ -492,7 +530,7 @@ fn modifiers_down() -> bool {
 
 /// Paste via the clipboard (works in every app), then put the user's clipboard back. A dictation that continues
 /// the previous one in the same window gets a leading space (see `join_with_previous`).
-fn paste(text: &str) -> Result<()> {
+fn paste(text: &str, join: bool) -> Result<()> {
     for _ in 0..75 {
         if !modifiers_down() {
             break;
@@ -500,10 +538,12 @@ fn paste(text: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let window = unsafe { GetForegroundWindow() } as isize;
-    let text = {
+    let text = if join {
         let last = LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner());
         let prev = last.as_ref().filter(|l| l.window == window && l.at.elapsed() < CONTINUE_WITHIN).map(|l| l.text.as_str());
         join_with_previous(prev, SINCE_PASTE.load(Ordering::SeqCst), text)
+    } else {
+        text.to_string()
     };
     let mut cb = arboard::Clipboard::new()?;
     let previous = cb.get_text().ok();
@@ -553,6 +593,67 @@ fn pill(app: &AppHandle, state: &str, message: Option<String>) {
     let _ = app.emit_to("pill", "dictation", json!({ "state": state, "message": message }));
 }
 
+/// Alt + Shift + Z: types the last dictation again, as it was saved (no joining with what is around the cursor).
+fn paste_last(app: &AppHandle) {
+    let last = app.state::<AppState>().db.list_dictations(1).ok().and_then(|v| v.into_iter().next());
+    match last.filter(|d| !d.text.trim().is_empty()) {
+        Some(d) => {
+            if let Err(e) = paste(&d.text, false) {
+                pill(app, "error", Some(format!("Could not type the text: {e}")));
+                hide_later(app, 3000);
+            }
+        }
+        None => {
+            pill(app, "error", Some("Nothing dictated yet.".into()));
+            hide_later(app, 2000);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- mute while dictating
+
+/// Mutes or unmutes the default speakers; returns whether they were muted before. `None` if Windows has no
+/// speakers or refused.
+fn set_speakers_muted(mute: bool) -> Option<bool> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+        let was = volume.GetMute().ok()?.as_bool();
+        if was != mute {
+            volume.SetMute(mute, std::ptr::null()).ok()?;
+        }
+        Some(was)
+    }
+}
+
+#[derive(Default)]
+struct MuteState {
+    /// Settings > "Mute audio while dictating" is on and no meeting is being recorded.
+    wanted: bool,
+    /// wfaster muted the speakers (they were not muted already).
+    muted: bool,
+    /// The dictation ended: never mute after this.
+    done: bool,
+}
+
+/// Unmutes the speakers when the dictation ends, if wfaster muted them.
+struct MuteGuard(Arc<Mutex<MuteState>>);
+
+impl Drop for MuteGuard {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.done = true;
+        if std::mem::take(&mut m.muted) {
+            let _ = set_speakers_muted(false);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- controller
 
 struct Rec {
@@ -560,6 +661,8 @@ struct Rec {
     samples: Arc<Mutex<Vec<f32>>>,
     collector: JoinHandle<()>,
     hands_free: bool,
+    /// Dropped with the recording: unmutes the speakers.
+    _mute: MuteGuard,
 }
 
 fn start(app: &AppHandle) -> Result<Rec> {
@@ -567,11 +670,26 @@ fn start(app: &AppHandle) -> Result<Rec> {
     let (capture, _) = audio::start_capture(false, tx)?;
     let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16_000 * 30)));
     let buf = samples.clone();
+    let wanted = {
+        let st = app.state::<AppState>();
+        // Never while notes are being taken: the call audio is recorded from the speakers.
+        st.settings.read().unwrap().mute_while_dictating && st.session.lock().unwrap().is_none()
+    };
+    let mute = Arc::new(Mutex::new(MuteState { wanted, ..Default::default() }));
+    let mute_state = mute.clone();
     let app = app.clone();
     let collector = std::thread::spawn(move || {
         let mut last = Instant::now();
+        let started = Instant::now();
         let mut peak = 0f32;
         while let Ok((_, chunk)) = rx.recv() {
+            // Mute only once it is clearly dictation, not a tap of Caps Lock or a Ctrl shortcut.
+            if started.elapsed() >= Duration::from_millis(TAP_MS) {
+                let mut m = mute_state.lock().unwrap_or_else(|e| e.into_inner());
+                if std::mem::take(&mut m.wanted) && !m.done {
+                    m.muted = set_speakers_muted(true) == Some(false);
+                }
+            }
             let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
             peak = peak.max(rms);
             let mut b = buf.lock().unwrap();
@@ -586,7 +704,7 @@ fn start(app: &AppHandle) -> Result<Rec> {
             }
         }
     });
-    Ok(Rec { capture, samples, collector, hands_free: false })
+    Ok(Rec { capture, samples, collector, hands_free: false, _mute: MuteGuard(mute) })
 }
 
 fn finish(app: &AppHandle, rec: Rec) {
@@ -611,7 +729,7 @@ fn finish(app: &AppHandle, rec: Rec) {
         let result = process(&app, samples).await;
         match result {
             Ok(Some(text)) => {
-                let pasted = tauri::async_runtime::spawn_blocking(move || paste(&text)).await;
+                let pasted = tauri::async_runtime::spawn_blocking(move || paste(&text, true)).await;
                 pill(&app, "hidden", None);
                 if let Ok(Err(e)) | Err(e) = pasted.map_err(anyhow::Error::from) {
                     pill(&app, "error", Some(format!("Could not type the text: {e}")));
@@ -727,6 +845,19 @@ fn cleanup_messages(raw: &str) -> Vec<serde_json::Value> {
     m
 }
 
+/// The model likes em dashes ("hold caps lock—it should be"); people dictating don't type them. Unless the
+/// speech-to-text output had one, a comma is used instead.
+pub(crate) fn plain_dashes(out: &str, raw: &str) -> String {
+    if raw.contains('—') || !out.contains('—') {
+        return out.to_string();
+    }
+    let mut s = out.replace(" — ", ", ").replace(" —", ",").replace("— ", ", ").replace('—', ", ");
+    while s.contains(",,") {
+        s = s.replace(",,", ",");
+    }
+    s.replace(" ,", ",")
+}
+
 fn strip_reply(out: &str) -> String {
     out.replace("<dictation>", "").replace("</dictation>", "").trim().trim_matches('"').trim().to_string()
 }
@@ -814,6 +945,38 @@ pub(crate) fn light_cleanup(raw: &str) -> String {
     out
 }
 
+/// Words that start a new clause: a long sentence without commas is split before one of them.
+const CLAUSE_WORDS: &[&str] = &[
+    "and", "so", "but", "because", "then", "if", "or", "when", "while", "after", "before", "once", "which", "where",
+    "although", "though", "also",
+];
+
+fn is_clause_word(w: &str) -> bool {
+    CLAUSE_WORDS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str())
+}
+
+fn ends_sentence(s: &str) -> bool {
+    s.trim_end().ends_with(['.', '!', '?', '।'])
+}
+
+/// A chunk boundary in the middle of a sentence: the model, seeing only its own chunk, may end it with a full stop
+/// or question mark and start the next chunk with a capital ("you have something? In your memory ..."). Undo that.
+/// `right_raw` is the next chunk as it was spoken.
+pub(crate) fn rejoin(left: &str, right: &str, right_raw: &str) -> (String, String) {
+    let l = left.trim_end();
+    let l = l.strip_suffix(['.', '?', '!']).filter(|r| !r.ends_with(['.', '?', '!'])).unwrap_or(l);
+    let first_word: String = right.chars().take_while(|c| c.is_alphanumeric() || *c == '\'').collect();
+    let spoken_lower = right_raw.trim_start().starts_with(char::is_lowercase);
+    let mut chars = right.chars();
+    let r = match chars.next() {
+        Some(c) if c.is_uppercase() && spoken_lower && !first_word.starts_with("I'") && first_word != "I" => {
+            c.to_lowercase().collect::<String>() + chars.as_str()
+        }
+        _ => right.to_string(),
+    };
+    (l.to_string(), r)
+}
+
 /// Splits dictated text into pieces of about `max_words` words, keeping sentences together; a very long sentence
 /// is split after a comma (or, failing that, every `max_words` words).
 pub(crate) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
@@ -825,8 +988,7 @@ pub(crate) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
             cur.push(' ');
         }
         cur.push_str(w);
-        let ends_sentence = w.ends_with(['.', '!', '?', '।']) && i + 1 < words.len();
-        if ends_sentence {
+        if ends_sentence(w) && i + 1 < words.len() {
             sentences.push(std::mem::take(&mut cur));
         }
     }
@@ -845,8 +1007,16 @@ pub(crate) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
         while start < ws.len() {
             let mut end = (start + max_words).min(ws.len());
             if end < ws.len() {
-                if let Some(comma) = (start + max_words / 2..end).rev().find(|&k| ws[k].ends_with(',')) {
+                let half = start + max_words / 2;
+                if let Some(comma) = (half..end).rev().find(|&k| ws[k].ends_with(',')) {
                     end = comma + 1;
+                } else if let Some(mut k) = (half + 1..end).rev().find(|&k| is_clause_word(ws[k])) {
+                    // Speech-to-text often writes a long thought without commas: break before "and", "so",
+                    // "because", ... (before the "and" of "and if").
+                    while k > half + 1 && is_clause_word(ws[k - 1]) {
+                        k -= 1;
+                    }
+                    end = k;
                 }
             }
             pieces.push(ws[start..end].join(" "));
@@ -886,7 +1056,7 @@ async fn clean_with_model(engines: &Arc<crate::engines::Engines>, model: &str, r
     for (p, t) in parts.iter().zip(tasks) {
         let cleaned = match t.await {
             Ok(Ok(o)) => {
-                let o = strip_reply(&o);
+                let o = plain_dashes(&strip_reply(&o), p);
                 if accept_cleanup(p, &o) {
                     o
                 } else {
@@ -905,6 +1075,13 @@ async fn clean_with_model(engines: &Arc<crate::engines::Engines>, model: &str, r
     if rejected > 0 {
         klog(format!("cleanup: kept the speech-to-text wording for {rejected} of {} chunks", parts.len()));
     }
+    for i in 0..out.len().saturating_sub(1) {
+        if !ends_sentence(&parts[i]) {
+            let (l, r) = rejoin(&out[i], &out[i + 1], &parts[i + 1]);
+            out[i] = l;
+            out[i + 1] = r;
+        }
+    }
     out.join(" ")
 }
 
@@ -913,15 +1090,25 @@ async fn process(app: &AppHandle, samples: Vec<f32>) -> Result<Option<String>> {
     let s = state.settings.read().unwrap().clone();
     let started = Instant::now();
     let ms = (samples.len() / 16) as u32;
-    let raw = state.engines.transcribe(&s.live_model, &samples, &s.language, "").await?;
-    let Some(raw) = crate::recorder::clean_text(&raw, ms) else { return Ok(None) };
-    let text = if !s.dictation_cleanup {
-        raw.clone()
-    } else if crate::paths::find_model(app, &s.dictation_model).is_some() {
-        clean_with_model(&state.engines, &s.dictation_model, &raw).await
-    } else {
-        light_cleanup(&raw)
+    let prompt = vocab::whisper_prompt(&s.dictionary);
+    let Some(heard) = state.engines.transcribe_checked(&s.live_model, &samples, &s.language, &prompt, &s.my_languages).await? else {
+        klog("dropped a transcript that was not in the user's languages".into());
+        anyhow::bail!("Didn't catch that. Try again.");
     };
+    if vocab::echoes_prompt(&heard, &prompt) {
+        return Ok(None);
+    }
+    let Some(raw) = crate::recorder::clean_text(&heard, ms) else { return Ok(None) };
+    let spelled = vocab::apply_words(&raw, &s.dictionary);
+    let text = if !s.dictation_cleanup {
+        spelled
+    } else if crate::paths::find_model(app, &s.dictation_model).is_some() {
+        clean_with_model(&state.engines, &s.dictation_model, &spelled).await
+    } else {
+        light_cleanup(&spelled)
+    };
+    // Again after the cleanup, which may have "corrected" a name back.
+    let text = vocab::apply_snippets(&vocab::apply_words(&text, &s.dictionary), &s.snippets);
     let _ = state.db.add_dictation(&raw, &text, ms as i64, started.elapsed().as_millis() as i64);
     let _ = app.emit("dictation-added", ());
     Ok(Some(text))
@@ -934,11 +1121,17 @@ pub fn spawn(app: AppHandle) {
     {
         let s = app.state::<AppState>().settings.read().unwrap().clone();
         set_hotkey(&s.dictation_hotkey, s.dictation_enabled);
+        set_paste_last(s.paste_last_shortcut);
     }
     spawn_hook();
     std::thread::Builder::new()
         .name("dictation".into())
         .spawn(move || {
+            // Key-down and key-up are timed here (tap or hold): this thread must not wait behind busy engines.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             let mut rec: Option<Rec> = None;
             let mut ignore_up = false;
             // When the dictation key went down, and whether Caps Lock was on then.
@@ -948,6 +1141,12 @@ pub fn spawn(app: AppHandle) {
                 klog(format!("dictation thread got {ev:?} (recording={})", rec.is_some()));
                 match ev {
                     Ev::Notes => crate::toggle_recording(&app),
+                    Ev::PasteLast => {
+                        if rec.is_none() {
+                            let app = app.clone();
+                            std::thread::spawn(move || paste_last(&app));
+                        }
+                    }
                     Ev::Down => {
                         if rec.as_ref().is_some_and(|r| r.hands_free) {
                             ignore_up = true;
@@ -985,7 +1184,7 @@ pub fn spawn(app: AppHandle) {
                                             continue;
                                         }
                                         Ok(Ev::Notes) => crate::toggle_recording(&app),
-                                        Ok(Ev::Down) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Ok(Ev::Down) | Ok(Ev::PasteLast) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                     }
                                 }
@@ -1065,7 +1264,7 @@ pub fn warm_up(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_cleanup, chunk_text, combo_held, hotkey_from_keys, hotkey_label, join_with_previous, light_cleanup,
+        accept_cleanup, chunk_text, combo_held, plain_dashes, rejoin, hotkey_from_keys, hotkey_label, join_with_previous, light_cleanup,
         new_words, notes_combo, parse_hotkey, SINCE_BREAK, SINCE_CHAR, SINCE_MOVED, SINCE_NOTHING,
     };
 
@@ -1138,6 +1337,36 @@ mod tests {
         let chunks = chunk_text(&run_on, 10);
         assert!(chunks[0].ends_with("w8,"), "{chunks:?}");
         assert_eq!(chunks.join(" ").split_whitespace().count(), 30);
+    }
+
+    /// A real 80-word dictation without commas was split after "you have something", and the model wrote
+    /// "you have something? In your memory, ...". It is now split before "and", and the pieces are joined back.
+    #[test]
+    fn run_on_dictations_are_split_before_clause_words_and_rejoined() {
+        let raw = "Can you please check what bug fixes improvement enhancement we can do in this software and please do update and if you have something which you could do after the whisper flow AA using that reference and you have something in your memory can kindly do that as well and publish test and once the testing is done and implemented then publish a new version please and if you need any input from me please use your recommended option.";
+        let chunks = chunk_text(raw, 40);
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        assert!(chunks[0].ends_with("using that reference"), "{chunks:?}");
+        assert!(chunks[1].starts_with("and you have something in your memory"), "{chunks:?}");
+        assert!(chunks[2].starts_with("and if you need"), "{chunks:?}");
+        assert_eq!(chunks.join(" "), raw);
+        assert_eq!(
+            rejoin("If you have something, use that reference?", "And you have something.", "and you have something"),
+            ("If you have something, use that reference".to_string(), "and you have something.".to_string())
+        );
+        // Kept: a capital the speaker said (a name, "I"), and an ellipsis.
+        assert_eq!(rejoin("Send it.", "Priya will check.", "Priya will check").1, "Priya will check.");
+        assert_eq!(rejoin("Send it.", "I will check.", "i will check").1, "I will check.");
+        assert_eq!(rejoin("Wait...", "then go", "then go").0, "Wait...");
+    }
+
+    /// Real cleanups: "after releasing. The hold caps lock—it should be back" and "in your memory—can kindly".
+    #[test]
+    fn em_dashes_the_speaker_never_said_become_commas() {
+        assert_eq!(plain_dashes("The hold caps lock—it should be back.", "the hold caps lock it should be back"), "The hold caps lock, it should be back.");
+        assert_eq!(plain_dashes("in your memory — can kindly do that", "x"), "in your memory, can kindly do that");
+        assert_eq!(plain_dashes("A—B", "A—B"), "A—B", "kept when it was in the transcript");
+        assert_eq!(plain_dashes("No dash here.", "x"), "No dash here.");
     }
 
     /// The glued text the user saw: "latest version.from the new versionAvailable."

@@ -101,7 +101,16 @@ async fn download_one(
     let dir = paths::models_dir(app);
     let dest = dir.join(m.file);
     let part = dir.join(format!("{}.part", m.file));
-    let have = std::fs::metadata(&part).map(|md| md.len()).unwrap_or(0).min(m.size);
+    let mut have = std::fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
+    if have == m.size {
+        // Downloaded completely last time, but wfaster closed before the file was renamed.
+        std::fs::rename(&part, &dest)?;
+        return Ok(());
+    }
+    if have > m.size {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
     let mut req = client.get(m.url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -112,6 +121,9 @@ async fn download_one(
         (std::fs::OpenOptions::new().append(true).open(&part)?, have)
     } else if status.is_success() {
         (std::fs::File::create(&part)?, 0)
+    } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        let _ = std::fs::remove_file(&part);
+        bail!("the partial download did not match the file on the server; click Download again to start it over");
     } else {
         bail!("the server answered {status}");
     };

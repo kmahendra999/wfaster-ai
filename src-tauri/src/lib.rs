@@ -9,6 +9,7 @@ mod paths;
 mod recorder;
 mod settings;
 mod summarize;
+mod vocab;
 
 use db::{Db, Meeting, Segment};
 use detector::MicApp;
@@ -91,6 +92,7 @@ fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i
                 .max(last_segment)
                 .max(0);
             state.db.reopen(id)?;
+            state.db.promote_refined(id)?;
             (id, m.app.clone(), offset)
         }
         None => {
@@ -134,6 +136,27 @@ fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i
     status_changed(app);
     let _ = app.emit("meeting-updated", json!({ "id": id }));
     Ok(id)
+}
+
+/// Meetings whose notes were cut short by a quit, crash or update are finished at the next start. With the
+/// recording on disk the transcript is rebuilt from it (the live queue was lost); otherwise the notes are written
+/// from the lines already transcribed.
+fn finish_interrupted_meetings(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let Ok(ids) = st.db.take_interrupted() else { return };
+    for id in ids {
+        let has_audio = [audio::Track::Me, audio::Track::Others].into_iter().any(|t| recorder::wav_path(app, id, t).is_file());
+        let has_lines = st.db.segments(id, None).map(|s| !s.is_empty()).unwrap_or(false);
+        let job = if has_audio && st.settings.read().unwrap().keep_audio {
+            recorder::PostJob::Refine { meeting_id: id }
+        } else if has_lines {
+            recorder::PostJob::Notes { meeting_id: id }
+        } else {
+            continue;
+        };
+        let _ = st.db.set_status(id, "transcribing", None);
+        let _ = st.post_tx.send(job);
+    }
 }
 
 /// Stops the current recording (if any). Transcription of the tail and the notes continue in the background.
@@ -489,7 +512,7 @@ fn delete_meeting(app: AppHandle, state: tauri::State<AppState>, id: i64) -> Cmd
 
 #[tauri::command]
 fn rename_meeting(state: tauri::State<AppState>, id: i64, title: String) -> CmdResult<()> {
-    state.db.rename(id, title.trim()).map_err(err)
+    state.db.rename_by_user(id, title.trim()).map_err(err)
 }
 
 #[tauri::command]
@@ -554,6 +577,7 @@ fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settin
         r.map_err(err)?;
     }
     dictation::set_hotkey(&settings.dictation_hotkey, settings.dictation_enabled);
+    dictation::set_paste_last(settings.paste_last_shortcut);
     apply_capture_protection(&app, settings.hide_from_capture);
     apply_notes_hotkey(&app, &settings.notes_hotkey);
     *state.settings.write().unwrap() = settings;
@@ -727,6 +751,7 @@ pub fn run() {
             apply_notes_hotkey(&handle, &settings.notes_hotkey);
             recorder::spawn_live_worker(handle.clone(), live_rx, post_tx);
             recorder::spawn_post_worker(handle.clone(), post_rx);
+            finish_interrupted_meetings(&handle);
             build_tray(app)?;
             spawn_window_watchdog(handle.clone());
             detector::spawn(handle.clone());

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, dayLabel, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type Meeting, type ModelsInfo, type Settings, type Status } from "./api";
+import { api, dayLabel, fmtClock, fmtDuration, hotkeyLabel, on, STATUS_TEXT, timeLabel, type Meeting, type ModelsInfo, type Settings, type Status } from "./api";
 import MeetingView from "./MeetingView";
 import SettingsView from "./SettingsView";
 import DictationView from "./DictationView";
@@ -141,7 +141,7 @@ export default function App() {
             </span>
           ) : meetingApps.length > 0 ? (
             <span>
-              <span className="pulse" /> {meetingApps.map((a) => a.name).join(", ")} is using the mic
+              <span className="pulse" /> {meetingApps.map((a) => a.name).join(", ")} {meetingApps.length > 1 ? "are" : "is"} using the mic
             </span>
           ) : (
             <span className="muted">Watching for Zoom, Teams, Meet and other calls</span>
@@ -215,8 +215,8 @@ export default function App() {
           <div className="empty">
             <h1>Meeting notes that stay on your PC</h1>
             <p>
-              Join a call in Zoom, Teams, Google Meet, Slack or WhatsApp and wfaster offers to take notes. You get a live
-              transcript, then a summary, the key points and the homework everyone was given.
+              Join a call in Zoom, Teams, Google Meet, Slack or WhatsApp and wfaster {settings?.autoStart === false ? "offers to take notes" : "takes notes automatically"}.
+              You get a live transcript, then a summary, the key points and the homework everyone was given.
             </p>
             {missingModels.length > 0 ? (
               <div className="callout">
@@ -228,10 +228,10 @@ export default function App() {
               <button className="primary" onClick={toggle} disabled={busy || !!recording}>Start notes now</button>
             )}
             <ul className="how">
-              <li><b>Detects meetings</b> when a call app starts using your microphone.</li>
+              <li><b>Detects meetings</b> by the microphone, the call's sound, or a Google Meet, Zoom or Teams tab in your browser.</li>
               <li><b>Records both sides</b>: your mic as “You”, the computer audio as “Others”. No bot joins the call.</li>
               <li><b>Writes notes</b> with a local AI model: summary, key points, decisions, homework and open questions.</li>
-              <li><b>Dictation everywhere.</b> Hold your dictation key (Ctrl + Win by default), speak, let go: clean, grammar-fixed text is typed into any app.</li>
+              <li><b>Dictation everywhere.</b> Hold <kbd>{settings ? hotkeyLabel(settings) : "your dictation key"}</kbd>, speak, let go: clean, grammar-fixed text is typed into any app.</li>
               <li><b>Unlimited and offline.</b> No account, no word limits, nothing leaves this computer.</li>
             </ul>
           </div>
