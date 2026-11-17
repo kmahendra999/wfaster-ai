@@ -9,6 +9,8 @@ interface Props {
   otherRecording: boolean;
   /** Settings > Show live transcript. */
   showLive: boolean;
+  /** Settings > Write the summary automatically. */
+  autoSummary: boolean;
   onDeleted: () => void;
   onToast: (msg: string) => void;
 }
@@ -36,7 +38,7 @@ function highlight(text: string, q: string): ReactNode {
   return parts.map((p, i) => (p.toLowerCase() === q.toLowerCase() ? <mark key={i}>{p}</mark> : p));
 }
 
-export default function MeetingView({ id, recording, otherRecording, showLive, onDeleted, onToast }: Props) {
+export default function MeetingView({ id, recording, otherRecording, showLive, autoSummary, onDeleted, onToast }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [tab, setTab] = useState<Tab>(recording ? (showLive ? "transcript" : "thoughts") : "summary");
   const [pass, setPass] = useState<"live" | "refined" | undefined>(undefined);
@@ -209,7 +211,7 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
           <span className={`status status-${m.status}`}>
             {m.status === "recording" && <span className="rec-dot small" />}
             {busy && <span className="spinner" />}
-            {STATUS_TEXT[m.status]}
+            {m.status === "done" && !notes ? "Transcript ready" : STATUS_TEXT[m.status]}
             {progress && ` ${progress.done}/${progress.total}`}
           </span>
         </div>
@@ -231,7 +233,11 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
               >
                 <span className="rec-dot small" /> Resume
               </button>
-              <button onClick={() => act(() => api.regenerateNotes(id), "Writing new notes…")} disabled={busy || segments.length === 0}>Rewrite notes</button>
+              {notes ? (
+                <button onClick={() => act(() => api.regenerateNotes(id), "Writing new notes…")} disabled={busy || segments.length === 0}>Rewrite notes</button>
+              ) : (
+                <button className="primary" onClick={() => act(() => api.regenerateNotes(id), "Writing the summary…")} disabled={busy || segments.length === 0}>Write summary</button>
+              )}
               {detail.hasAudio && (
                 <button onClick={() => act(() => api.improveTranscript(id), "Improving the transcript with the accurate model. This can take a while.")} disabled={busy} title="Re-transcribe the recording with the more accurate model, then rewrite the notes">
                   Improve transcript
@@ -371,11 +377,20 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
           {!notes ? (
             <div className="placeholder">
               {m.status === "recording" ? (
-                <p>The summary is written when the meeting ends. Use <b>My thoughts</b> to jot down what matters to you.</p>
+                autoSummary ? (
+                  <p>The summary is written when the meeting ends. Use <b>My thoughts</b> to jot down what matters to you.</p>
+                ) : (
+                  <p>Automatic summaries are off (Settings › Notetaker). After the meeting, click <b>Write summary</b> to get one.</p>
+                )
               ) : busy ? (
                 <p><span className="spinner" /> {m.status === "summarizing" ? "The local AI is reading the transcript and writing your notes…" : `${STATUS_TEXT[m.status]}…`}</p>
+              ) : segments.length > 0 ? (
+                <>
+                  <p>No summary yet. The local AI can write the summary, key points, decisions and homework from the transcript.</p>
+                  <p><button className="primary" onClick={() => act(() => api.regenerateNotes(id), "Writing the summary…")}>Write summary</button></p>
+                </>
               ) : (
-                <p>No notes yet. {segments.length > 0 && <button className="link" onClick={() => act(() => api.regenerateNotes(id))}>Write notes</button>}</p>
+                <p>No summary: no speech was captured.</p>
               )}
             </div>
           ) : (

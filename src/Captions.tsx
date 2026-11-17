@@ -21,6 +21,8 @@ export default function Captions() {
   const [activity, setActivity] = useState<(Activity & { at: number }) | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [ended, setEnded] = useState<number | null>(null);
+  /** The summary is written by itself when the meeting ends (Settings > Notetaker). */
+  const [summary, setSummary] = useState(true);
   const [now, setNow] = useState(Date.now());
   const meetingRef = useRef<number | null>(null);
   const recordingRef = useRef<Status["recording"]>(null);
@@ -49,9 +51,10 @@ export default function Captions() {
   useEffect(() => {
     sync();
     const offs = [
-      on<{ state: "live" | "ended" }>("captions", (p) => {
+      on<{ state: "live" | "ended"; summary?: boolean }>("captions", (p) => {
         if (p.state === "ended") {
           setEnded(Date.now());
+          setSummary(p.summary ?? true);
           setActivity(null);
         } else sync();
       }),
@@ -113,7 +116,7 @@ export default function Captions() {
     return (
       <div className="cc-chip" role="status" title="Show live captions (drag to move)" onMouseDown={dragOrClick(() => fold(false))}>
         <span className={`cc-dot ${ended ? "ended" : ""}`} />
-        <span className="cc-chip-text">{ended ? "Writing notes…" : "Transcribing"}</span>
+        <span className="cc-chip-text">{ended ? (summary ? "Writing notes…" : "Finishing…") : "Transcribing"}</span>
         {!ended && <Bars a={live && (live.others.level > live.me.level ? live.others : live.me)} />}
         <span className="cc-time">{fmtClock(elapsed)}</span>
         <span className="cc-chip-cc" aria-hidden>CC</span>
@@ -142,7 +145,9 @@ export default function Captions() {
     <div className="cc" role="region" aria-label="Live captions">
       <div className="cc-head" onMouseDown={dragOrClick()} title="Drag to move">
         <span className={`cc-dot ${ended ? "ended" : ""}`} />
-        <span className="cc-title">{ended ? "Meeting ended · writing your notes" : `Transcribing${rec.app ? ` · ${rec.app}` : ""}`}</span>
+        <span className="cc-title">
+          {ended ? `Meeting ended · ${summary ? "writing your notes" : "finishing the transcript"}` : `Transcribing${rec.app ? ` · ${rec.app}` : ""}`}
+        </span>
         <span className="cc-time">{fmtClock(elapsed)}</span>
         {behind && !ended && <span className="cc-behind" title="The transcript is a little behind and will catch up">catching up</span>}
         {!ended && (

@@ -167,9 +167,9 @@ fn finish_interrupted_meetings(app: &AppHandle) {
         let has_audio = [audio::Track::Me, audio::Track::Others].into_iter().any(|t| recorder::wav_path(app, id, t).is_file());
         let has_lines = st.db.segments(id, None).map(|s| !s.is_empty()).unwrap_or(false);
         let job = if has_audio && st.settings.read().unwrap().keep_audio {
-            recorder::PostJob::Refine { meeting_id: id }
+            recorder::PostJob::Recover { meeting_id: id, refine: true }
         } else if has_lines {
-            recorder::PostJob::Notes { meeting_id: id }
+            recorder::PostJob::Recover { meeting_id: id, refine: false }
         } else {
             continue;
         };
@@ -380,6 +380,13 @@ pub fn notify_notes_ready(app: &AppHandle, id: i64) {
     show_prompt(app, json!({ "kind": "ready", "meetingId": id, "title": title }));
 }
 
+/// Automatic summaries are off: the meeting's transcript is ready, and the card offers to write the summary.
+pub fn notify_transcript_ready(app: &AppHandle, id: i64) {
+    let state = app.state::<AppState>();
+    let title = state.db.get_meeting(id).ok().flatten().map(|m| m.title).unwrap_or_default();
+    show_prompt(app, json!({ "kind": "transcript", "meetingId": id, "title": title }));
+}
+
 // ---------------------------------------------------------------- live captions
 //
 // While notes are taken, a caption bar floats above the other windows (bottom centre by default, draggable) and
@@ -516,7 +523,8 @@ fn end_captions(app: &AppHandle) {
         return;
     }
     let generation = CAPTIONS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit_to("captions", "captions", json!({ "state": "ended" }));
+    let summary = app.state::<AppState>().settings.read().unwrap().auto_summary;
+    let _ = app.emit_to("captions", "captions", json!({ "state": "ended", "summary": summary }));
     let h = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(CAPTIONS_LINGER);

@@ -124,9 +124,9 @@ footer shows version and "Up to date; check again?".
 
 ## Behaviours to match exactly (Notetaker)
 
-1. A call starts (Zoom/Teams/Meet/…): if auto-start is on, recording starts; otherwise a card asks "Start notes?".
+1. A call starts (Zoom/Teams/Meet/…): if auto-start is on, recording starts; otherwise a card asks "Start notes?". Ours (0.1.5): a call on any website counts too (the browser holds the microphone and plays sound, both for 12 s), not only Meet / Zoom / Teams tabs.
 2. While recording: a pill/bar shows it's on; live transcript (if enabled) fills the Transcript tab; My thoughts notepad is available. Ours (0.1.4): the live caption bar is that "it's on" bar.
 3. Call ends: recording stops automatically; a hard stop at the maximum length, with a warning first. Ours (0.1.4): notes started by hand before a call follow the call once it is detected, so they stop when it ends.
-4. After stop: a refined transcript replaces the live one, then the summary is written; a toast says the summary is ready and My thoughts links to it.
+4. After stop: a refined transcript replaces the live one, then the summary is written; a toast says the summary is ready and My thoughts links to it. Ours (0.1.5): Settings › Notetaker › "Write the summary automatically" (on by default); off: only the transcript is finished, a "Transcript ready" card and the meeting page offer **Write summary**.
 5. Summary format: overview paragraph → topic headings with bullets → (ours adds) **Key points**, **Homework / action items** checklist, decisions, open questions. Written in the meeting's language.
 6. Resume continues the same meeting; Previous/Next note moves through meetings.

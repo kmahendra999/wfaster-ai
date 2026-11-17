@@ -88,6 +88,8 @@ export interface Settings {
   autoDetect: boolean;
   autoStart: boolean;
   autoStop: boolean;
+  /** Write the summary by itself when a meeting ends (off: only when the user clicks Write summary). */
+  autoSummary: boolean;
   captureSystemAudio: boolean;
   liveModel: string;
   refineModel: string;
@@ -250,6 +252,7 @@ export type PromptPayload =
   | { kind: "detected"; app: string }
   | { kind: "started"; app: string; meetingId: number }
   | { kind: "ready"; meetingId: number; title: string }
+  | { kind: "transcript"; meetingId: number; title: string }
   | { kind: "warning"; meetingId: number; message: string }
   | { kind: "error"; message: string };
 

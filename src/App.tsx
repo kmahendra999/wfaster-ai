@@ -205,6 +205,7 @@ export default function App() {
             recording={recording?.meetingId === view.id}
             otherRecording={!!recording && recording.meetingId !== view.id}
             showLive={settings?.showLiveTranscript ?? true}
+            autoSummary={settings?.autoSummary ?? true}
             onDeleted={() => { setView({ kind: "home" }); refresh(); }}
             onToast={setToast}
           />
@@ -228,10 +229,10 @@ export default function App() {
               <button className="primary" onClick={toggle} disabled={busy || !!recording}>Start notes now</button>
             )}
             <ul className="how">
-              <li><b>Detects meetings</b> by the microphone, the call's sound, or a Google Meet, Zoom or Teams tab in your browser.</li>
+              <li><b>Detects meetings</b> by the microphone and the call's sound: Zoom, Teams, Google Meet or a call on any other website. Notes start and stop with the call.</li>
               <li><b>Records both sides</b>: your mic as “You”, the computer audio as “Others”. No bot joins the call.</li>
               <li><b>Live captions</b>: while notes are taken, a caption bar on top of your screen shows what is said, line by line, and stops when the call ends.</li>
-              <li><b>Writes notes</b> with a local AI model: summary, key points, decisions, homework and open questions.</li>
+              <li><b>Writes notes</b> with a local AI model when the call ends (or when you ask, if you turn that off): summary, key points, decisions, homework and open questions.</li>
               <li><b>Dictation everywhere.</b> Hold <kbd>{settings ? hotkeyLabel(settings) : "your dictation key"}</kbd>, speak, let go: clean, grammar-fixed text is typed into any app.</li>
               <li><b>Unlimited and offline.</b> No account, no word limits, nothing leaves this computer.</li>
             </ul>

@@ -45,6 +45,15 @@ export default function Prompt() {
         ["Dismiss", close, false],
       ];
       break;
+    case "transcript":
+      // Automatic summaries are off (Settings > Notetaker).
+      title = "Transcript ready";
+      body = p.title || "Your meeting transcript is ready.";
+      actions = [
+        ["Write summary", () => { close(); api.regenerateNotes(p.meetingId); api.openMeeting(p.meetingId); }, true],
+        ["View", () => { close(); api.openMeeting(p.meetingId); }, false],
+      ];
+      break;
     case "warning":
       title = "Recording ends soon";
       body = p.message;

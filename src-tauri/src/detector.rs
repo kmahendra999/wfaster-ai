@@ -1,7 +1,7 @@
-//! Automatic meeting detection, fully local: Windows records which apps are using the microphone
-//! right now (Settings > Privacy > Microphone). An app whose LastUsedTimeStop is 0 holds the mic.
-//! When a known meeting app (or a browser, for Google Meet / web Zoom / web Teams) grabs the mic,
-//! we prompt or start notes; when it lets go, we stop and write the notes.
+//! Automatic meeting detection, fully local: which apps use the microphone (Windows records it under
+//! Settings > Privacy > Microphone; an app whose LastUsedTimeStop is 0 holds the mic), which apps play sound
+//! (Windows audio sessions) and which browser windows show a meeting site. When a call starts we prompt or start
+//! notes; when it ends we stop and finish the transcript (see "meeting signals" below).
 use crate::AppState;
 use serde::Serialize;
 use serde_json::json;
@@ -50,6 +50,13 @@ const KNOWN: &[(&str, &str, bool)] = &[
     ("goto.exe", "GoTo Meeting", true),
     ("ringcentral.exe", "RingCentral", true),
     ("lark.exe", "Lark", true),
+    ("viber.exe", "Viber", true),
+    ("line.exe", "LINE", true),
+    ("messenger.exe", "Messenger", true),
+    ("chime.exe", "Amazon Chime", true),
+    ("bluejeans.exe", "BlueJeans", true),
+    ("element.exe", "Element", true),
+    ("jitsi meet.exe", "Jitsi Meet", true),
     ("chrome.exe", "Google Chrome", true),
     ("msedge.exe", "Microsoft Edge", true),
     ("firefox.exe", "Firefox", true),
@@ -118,12 +125,15 @@ pub fn active_mic_apps() -> Vec<MicApp> {
 
 // ---------------------------------------------------------------- meeting signals
 //
-// A call is detected from three local signals, read every 2 seconds:
+// A call is detected from local signals, read every 2 seconds:
 //  1. a meeting app holds the microphone (above);
 //  2. a meeting app keeps playing sound (Windows audio sessions), e.g. a Zoom or Teams call while you are muted;
 //     an app must play for OUTPUT_FOR first, so notification sounds don't count;
 //  3. for browsers: a window whose title is a meeting site (Google Meet, Zoom, Teams, ...) while the browser holds
-//     the microphone or keeps playing sound. Sound or mic alone in a browser is a video or voice search, not a call.
+//     the microphone or keeps playing sound;
+//  4. a call on any other website (or with another tab in front): the browser holds the microphone and plays sound
+//     at the same time, both for BROWSER_CALL_FOR. Sound or mic alone in a browser is a video, voice search or
+//     voice typing, not a call.
 
 /// Desktop meeting apps whose sound output alone means a call is on.
 const OUTPUT_MEETING_APPS: &[(&str, &str)] = &[
@@ -143,6 +153,9 @@ const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "brave.ex
 
 /// How long an app must keep playing sound before it counts as a call.
 const OUTPUT_FOR: Duration = Duration::from_secs(6);
+/// How long a browser must hold the microphone (while also playing sound) before it counts as a call on a site we
+/// don't recognise. Voice search holds it for a few seconds.
+const BROWSER_CALL_FOR: Duration = Duration::from_secs(12);
 
 fn is_browser(exe: &str) -> bool {
     BROWSERS.contains(&exe)
@@ -168,6 +181,14 @@ pub(crate) fn meeting_site(title: &str) -> Option<&'static str> {
         Some("Jitsi Meet")
     } else if t.contains("whereby") {
         Some("Whereby")
+    } else if t.contains("zoho meeting") {
+        Some("Zoho Meeting")
+    } else if t.contains("goto meeting") || t.contains("gotomeeting") {
+        Some("GoTo Meeting")
+    } else if t.contains("bluejeans") {
+        Some("BlueJeans")
+    } else if t.contains("amazon chime") {
+        Some("Amazon Chime")
     } else {
         None
     }
@@ -181,6 +202,8 @@ pub(crate) struct Snapshot {
     pub mic_exes: HashSet<String>,
     /// Exe names that have been playing sound for at least OUTPUT_FOR.
     pub playing: HashSet<String>,
+    /// Exe names that have held the microphone for at least BROWSER_CALL_FOR.
+    pub long_mic: HashSet<String>,
     /// (browser exe, meeting site) for each browser window showing a meeting site.
     pub tabs: Vec<(String, &'static str)>,
 }
@@ -215,25 +238,46 @@ pub(crate) fn meetings(s: &Snapshot) -> Vec<Candidate> {
             add(Candidate { key: format!("tab:{exe}:{site}"), name: site.to_string(), browser: Some(exe.clone()) });
         }
     }
+    // A call on any other website: the browser talks and listens at once, for a while.
+    let mut browsers: Vec<&String> = s.long_mic.iter().filter(|e| is_browser(e) && s.playing.contains(*e)).collect();
+    browsers.sort();
+    for exe in browsers {
+        // With a meeting tab, the call was added above under the site's name.
+        if !s.tabs.iter().any(|(e, _)| e == exe) {
+            add(Candidate { key: format!("browser:{exe}"), name: classify(exe).0, browser: Some(exe.clone()) });
+        }
+    }
     out
 }
 
-/// Calls that must not be offered or started again, by call name ("Zoom", "Google Meet"), with when each was last
-/// seen missing.
+/// Calls that must not be offered or started again, with when each was last seen missing. A call is known by its
+/// name ("Zoom", "Google Meet") and, in a browser, by the browser too: one browser call shows up as "Google Meet"
+/// while its tab is in front and as "Google Chrome" when another tab is.
 #[derive(Default)]
 pub(crate) struct Suppressed(std::collections::HashMap<String, Option<Instant>>);
 
-impl Suppressed {
-    pub fn insert(&mut self, name: &str) {
-        self.0.insert(name.to_string(), None);
+fn call_keys(name: &str, browser: Option<&str>) -> Vec<String> {
+    let mut keys = vec![name.to_string()];
+    if let Some(b) = browser {
+        keys.push(format!("browser:{b}"));
     }
-    pub fn contains(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+    keys
+}
+
+impl Suppressed {
+    pub fn insert(&mut self, name: &str, browser: Option<&str>) {
+        for k in call_keys(name, browser) {
+            self.0.insert(k, None);
+        }
+    }
+    pub fn contains(&self, c: &Candidate) -> bool {
+        call_keys(&c.name, c.browser.as_deref()).iter().any(|k| self.0.contains_key(k))
     }
     /// Forget calls that have been gone for `SUPPRESS_FOR`.
     pub fn update(&mut self, calls: &[Candidate], now: Instant) {
-        self.0.retain(|name, gone| {
-            if calls.iter().any(|c| &c.name == name) {
+        let seen: HashSet<String> = calls.iter().flat_map(|c| call_keys(&c.name, c.browser.as_deref())).collect();
+        self.0.retain(|key, gone| {
+            if seen.contains(key) {
                 *gone = None;
                 true
             } else {
@@ -361,8 +405,9 @@ pub fn spawn(app: AppHandle) {
             // Auto-stop only after the recorded call has been seen during this recording: a Resume after the call
             // ended, or notes started by hand, must not stop on their own 15 s later.
             let mut seen_in_call = false;
-            // When each app started playing sound (cleared when it stops).
+            // When each app started playing sound / using the microphone (cleared when it stops).
             let mut playing_since: std::collections::HashMap<String, Instant> = Default::default();
+            let mut mic_since: std::collections::HashMap<String, Instant> = Default::default();
             // The browser running the call being recorded, if it is a browser call.
             let mut recording_browser: Option<String> = None;
             loop {
@@ -385,10 +430,19 @@ pub fn spawn(app: AppHandle) {
                 for exe in &now_playing {
                     playing_since.entry(exe.clone()).or_insert_with(Instant::now);
                 }
+                let mic_exes: HashSet<String> = apps.iter().map(|a| exe_of(&a.id)).collect();
+                mic_since.retain(|exe, _| mic_exes.contains(exe));
+                for exe in &mic_exes {
+                    mic_since.entry(exe.clone()).or_insert_with(Instant::now);
+                }
+                let longer = |since: &std::collections::HashMap<String, Instant>, d: Duration| -> HashSet<String> {
+                    since.iter().filter(|(_, t)| t.elapsed() >= d).map(|(e, _)| e.clone()).collect()
+                };
                 let snap = Snapshot {
-                    mic_exes: apps.iter().map(|a| exe_of(&a.id)).collect(),
+                    mic_exes,
                     mic: apps,
-                    playing: playing_since.iter().filter(|(_, t)| t.elapsed() >= OUTPUT_FOR).map(|(e, _)| e.clone()).collect(),
+                    playing: longer(&playing_since, OUTPUT_FOR),
+                    long_mic: longer(&mic_since, BROWSER_CALL_FOR),
                     tabs: meeting_tabs(&procs),
                 };
                 let calls = meetings(&snap);
@@ -403,8 +457,8 @@ pub fn spawn(app: AppHandle) {
                         if !settings.auto_detect {
                             continue;
                         }
-                        let Some(c) = calls.iter().find(|c| !suppressed.contains(&c.name)) else { continue };
-                        suppressed.insert(&c.name);
+                        let Some(c) = calls.iter().find(|c| !suppressed.contains(c)) else { continue };
+                        suppressed.insert(&c.name, c.browser.as_deref());
                         if settings.auto_start {
                             match crate::start_recording(&app, Some(c.name.clone())) {
                                 Ok(id) => {
@@ -421,12 +475,12 @@ pub fn spawn(app: AppHandle) {
                         }
                     }
                     Some(Some(source)) => {
-                        // Stopping by hand during the call must not restart it.
-                        suppressed.insert(&source);
                         if recording_browser.is_none() {
                             // Notes started from the card or by Resume: learn which browser runs the call.
                             recording_browser = calls.iter().find(|c| c.name == source).and_then(|c| c.browser.clone());
                         }
+                        // Stopping by hand during the call must not restart it.
+                        suppressed.insert(&source, recording_browser.as_deref());
                         if still_in_call(&source, recording_browser.as_deref(), &snap) {
                             seen_in_call = true;
                             gone_since = None;
@@ -444,7 +498,7 @@ pub fn spawn(app: AppHandle) {
                         if settings.auto_detect {
                             if let Some(c) = calls.first() {
                                 if crate::adopt_call(&app, &c.name) {
-                                    suppressed.insert(&c.name);
+                                    suppressed.insert(&c.name, c.browser.as_deref());
                                     recording_browser = c.browser.clone();
                                     seen_in_call = true;
                                     gone_since = None;
@@ -471,15 +525,63 @@ mod tests {
         let none = meetings(&snap(&[], &[], &[]));
         let t0 = Instant::now();
         let mut s = Suppressed::default();
-        s.insert("Google Meet");
+        s.insert("Google Meet", Some("chrome.exe"));
         s.update(&none, t0); // another tab in front
         s.update(&none, t0 + Duration::from_secs(20));
-        assert!(s.contains("Google Meet"));
+        assert!(s.contains(&meet[0]));
         s.update(&meet, t0 + Duration::from_secs(30)); // back to the Meet tab: still the same call
-        assert!(s.contains("Google Meet"));
+        assert!(s.contains(&meet[0]));
         s.update(&none, t0 + Duration::from_secs(40));
         s.update(&none, t0 + Duration::from_secs(40) + SUPPRESS_FOR);
-        assert!(!s.contains("Google Meet"), "a new call later is offered again");
+        assert!(!s.contains(&meet[0]), "a new call later is offered again");
+    }
+
+    /// A Meet call stopped by hand, then another tab brought to the front: the same call now shows up as a call in
+    /// Chrome. It must not start again under that name.
+    #[test]
+    fn a_browser_call_stopped_by_hand_does_not_start_again_from_another_tab() {
+        let chrome = r"C:#Program Files#Google#Chrome#Application#chrome.exe";
+        let meet = meetings(&snap(&[chrome], &["chrome.exe"], &[("chrome.exe", "Google Meet")]));
+        let other_tab = meetings(&snap_long(&[chrome], &["chrome.exe"], &[]));
+        assert_eq!(other_tab[0].name, "Google Chrome");
+        let t0 = Instant::now();
+        let mut s = Suppressed::default();
+        s.insert(&meet[0].name, meet[0].browser.as_deref());
+        s.update(&other_tab, t0);
+        assert!(s.contains(&other_tab[0]));
+        // A Zoom call is a different call.
+        let zoom = meetings(&snap(&[], &["zoom.exe"], &[]));
+        assert!(!s.contains(&zoom[0]));
+    }
+
+    #[test]
+    fn a_call_on_any_website_is_detected_when_the_browser_talks_and_listens() {
+        let edge = r"C:#Program Files (x86)#Microsoft#Edge#Application#msedge.exe";
+        // A call on a site wfaster doesn't know (or with another tab in front): mic and sound for a while.
+        let calls = meetings(&snap_long(&[edge], &["msedge.exe"], &[]));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "Microsoft Edge");
+        assert_eq!(calls[0].browser.as_deref(), Some("msedge.exe"));
+        // Voice search for a moment while a video plays: not long enough.
+        assert!(meetings(&snap(&[edge], &["msedge.exe"], &[])).is_empty());
+        // Voice typing without sound, or a video without the mic: not a call.
+        assert!(meetings(&snap_long(&[edge], &[], &[])).is_empty());
+        assert!(meetings(&snap_long(&[], &["msedge.exe"], &[])).is_empty());
+        // A known meeting tab names the call; the same browser is not counted twice.
+        let calls = meetings(&snap_long(&[edge], &["msedge.exe"], &[("msedge.exe", "Microsoft Teams")]));
+        assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Microsoft Teams"]);
+        // Desktop apps that are not browsers (a game, a recorder) are not calls by this rule.
+        assert!(meetings(&snap_long(&[r"C:#Games#game.exe"], &["game.exe"], &[])).is_empty());
+        // The call goes on while the browser holds the mic, and ends when it lets go.
+        assert!(still_in_call("Microsoft Edge", Some("msedge.exe"), &snap(&[edge], &[], &[])));
+        assert!(!still_in_call("Microsoft Edge", Some("msedge.exe"), &snap(&[], &["msedge.exe"], &[])));
+    }
+
+    /// Like `snap`, with every app holding the mic for longer than BROWSER_CALL_FOR.
+    fn snap_long(mic_keys: &[&str], playing: &[&str], tabs: &[(&str, &'static str)]) -> Snapshot {
+        let mut s = snap(mic_keys, playing, tabs);
+        s.long_mic = s.mic_exes.clone();
+        s
     }
 
     fn mic(id: &str) -> MicApp {
@@ -493,6 +595,7 @@ mod tests {
             mic_exes: mic_keys.iter().map(|k| super::exe_of(k)).collect(),
             mic,
             playing: playing.iter().map(|s| s.to_string()).collect(),
+            long_mic: Default::default(),
             tabs: tabs.iter().map(|(e, s)| (e.to_string(), *s)).collect(),
         }
     }
@@ -505,6 +608,7 @@ mod tests {
         assert_eq!(meeting_site("Meeting with Priya | Microsoft Teams - Microsoft Edge"), Some("Microsoft Teams"));
         assert_eq!(meeting_site("KISI AUR KAY SATH | NEW SONG - YouTube - Google Chrome"), None);
         assert_eq!(meeting_site("How to meet deadlines - Google Search"), None);
+        assert_eq!(meeting_site("Zoho Meeting - Weekly sync - Google Chrome"), Some("Zoho Meeting"));
     }
 
     #[test]

@@ -55,9 +55,33 @@ pub enum LiveJob {
 }
 
 pub enum PostJob {
+    /// The meeting ended and its live transcript is complete.
     Finish { meeting_id: i64 },
+    /// A meeting cut short by a quit or crash, finished at the next start (`refine`: rebuild the transcript from
+    /// the recording, as the live queue was lost).
+    Recover { meeting_id: i64, refine: bool },
+    /// "Improve transcript".
     Refine { meeting_id: i64 },
+    /// "Write summary" / "Rewrite notes".
     Notes { meeting_id: i64 },
+}
+
+impl PostJob {
+    /// (meeting, improve the transcript first, write the summary). With automatic summaries off, a meeting that
+    /// ends only gets its transcript; the summary waits until the user asks for it. "Improve transcript" rewrites
+    /// a summary the meeting already has.
+    pub(crate) fn plan(&self, auto_refine: bool, auto_summary: bool, has_notes: bool) -> (i64, bool, bool) {
+        match *self {
+            PostJob::Finish { meeting_id } => (meeting_id, auto_refine, auto_summary),
+            PostJob::Recover { meeting_id, refine } => (meeting_id, refine, auto_summary),
+            PostJob::Refine { meeting_id } => (meeting_id, true, auto_summary || has_notes),
+            PostJob::Notes { meeting_id } => (meeting_id, false, true),
+        }
+    }
+
+    fn meeting_id(&self) -> i64 {
+        self.plan(false, false, false).0
+    }
 }
 
 pub struct Session {
@@ -469,14 +493,11 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
             let db = state.db.clone();
             let engines = state.engines.clone();
             let settings = state.settings.read().unwrap().clone();
-            let (id, refine) = match job {
-                PostJob::Finish { meeting_id } => (meeting_id, settings.auto_refine),
-                PostJob::Refine { meeting_id } => (meeting_id, true),
-                PostJob::Notes { meeting_id } => (meeting_id, false),
-            };
-            if db.get_meeting(id).ok().flatten().is_none() {
+            let id = job.meeting_id();
+            let Some(meeting) = db.get_meeting(id).ok().flatten() else {
                 continue; // deleted meanwhile
-            }
+            };
+            let (_, refine, summary) = job.plan(settings.auto_refine, settings.auto_summary, meeting.notes.is_some());
             let exists = |db: &Arc<Db>| db.get_meeting(id).ok().flatten().is_some();
             if refine {
                 let _ = db.set_status(id, "refining", None);
@@ -488,6 +509,16 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
             }
             if !exists(&db) {
                 continue; // deleted while its transcript was improved
+            }
+            if !summary {
+                // Automatic summaries are off: the transcript is ready; "Write summary" writes the notes.
+                let _ = db.set_status(id, "done", None);
+                emit_meeting(&app, id);
+                crate::notify_transcript_ready(&app, id);
+                if rx.is_empty() {
+                    engines.stop_llama().await; // started by an earlier job that had more work queued
+                }
+                continue;
             }
             let _ = db.set_status(id, "summarizing", None);
             emit_meeting(&app, id);
@@ -667,6 +698,22 @@ mod tests {
         assert!(meter_level(0.012) > 0.2, "a quiet call lights two bars");
         assert!(meter_level(0.1) > 0.6, "normal speech lights all four");
         assert_eq!(meter_level(2.0), 1.0);
+    }
+
+    #[test]
+    fn with_automatic_summaries_off_a_meeting_gets_its_transcript_and_waits_for_write_summary() {
+        let ended = PostJob::Finish { meeting_id: 7 };
+        assert_eq!(ended.plan(false, true, false), (7, false, true), "on: the summary is written when the call ends");
+        assert_eq!(ended.plan(false, false, false), (7, false, false), "off: transcript only");
+        assert_eq!(ended.plan(true, false, false), (7, true, false), "the transcript is still improved if asked");
+        // Notes cut short by a crash follow the same choice.
+        assert_eq!(PostJob::Recover { meeting_id: 7, refine: true }.plan(false, false, false), (7, true, false));
+        assert_eq!(PostJob::Recover { meeting_id: 7, refine: false }.plan(false, true, false), (7, false, true));
+        // Write summary always writes it.
+        assert_eq!(PostJob::Notes { meeting_id: 7 }.plan(false, false, false), (7, false, true));
+        // Improve transcript rewrites a summary the meeting has, and writes none it doesn't have.
+        assert_eq!(PostJob::Refine { meeting_id: 7 }.plan(false, false, true), (7, true, true));
+        assert_eq!(PostJob::Refine { meeting_id: 7 }.plan(false, false, false), (7, true, false));
     }
 
     #[test]

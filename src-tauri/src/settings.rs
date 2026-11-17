@@ -41,6 +41,9 @@ pub struct Settings {
     pub auto_start: bool,
     /// Stop and write notes when the meeting app releases the microphone.
     pub auto_stop: bool,
+    /// When a meeting ends, the local AI writes the summary, key points and homework by itself. Off: only the
+    /// transcript is finished, and the summary is written when the user asks for it (Write summary).
+    pub auto_summary: bool,
     /// Also record what the computer plays (the other participants).
     pub capture_system_audio: bool,
     /// Whisper model for the live transcript.
@@ -104,6 +107,7 @@ impl Default for Settings {
             auto_detect: true,
             auto_start: true,
             auto_stop: true,
+            auto_summary: true,
             capture_system_audio: true,
             live_model: WHISPER_FAST.into(),
             refine_model: WHISPER_ACCURATE.into(),
