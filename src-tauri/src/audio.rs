@@ -42,33 +42,47 @@ impl Capture {
 
 /// Starts capture on a dedicated thread (cpal streams are not Send). Returns warnings, e.g. when the
 /// computer audio could not be opened but the microphone works.
-pub fn start_capture(system_audio: bool, tx: mpsc::Sender<(Track, Vec<f32>)>) -> Result<(Capture, Vec<String>)> {
+/// Records the microphone (`mic`, as "You") and/or what the computer plays (`system_audio`, as "Others"). Notes for
+/// a video record only the computer's sound: the room is not part of a lecture.
+pub fn start_capture(mic: bool, system_audio: bool, tx: mpsc::Sender<(Track, Vec<f32>)>) -> Result<(Capture, Vec<String>)> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<String>, String>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let handle = std::thread::Builder::new().name("audio-capture".into()).spawn(move || {
         let host = cpal::default_host();
         let mut streams = Vec::new();
         let mut warnings = Vec::new();
-        match host.default_input_device() {
-            Some(dev) => match open_stream(&dev, true, Track::Me, tx.clone()) {
-                Ok(s) => streams.push(s),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("Microphone could not be opened: {e}")));
+        if mic {
+            match host.default_input_device() {
+                Some(dev) => match open_stream(&dev, true, Track::Me, tx.clone()) {
+                    Ok(s) => streams.push(s),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("Microphone could not be opened: {e}")));
+                        return;
+                    }
+                },
+                None => {
+                    let _ = ready_tx.send(Err("No microphone found.".into()));
                     return;
                 }
-            },
-            None => {
-                let _ = ready_tx.send(Err("No microphone found.".into()));
-                return;
             }
         }
         if system_audio {
-            match host.default_output_device() {
+            let problem = match host.default_output_device() {
                 Some(dev) => match open_stream(&dev, false, Track::Others, tx.clone()) {
-                    Ok(s) => streams.push(s),
-                    Err(e) => warnings.push(format!("Computer audio could not be captured: {e}")),
+                    Ok(s) => {
+                        streams.push(s);
+                        None
+                    }
+                    Err(e) => Some(format!("Computer audio could not be captured: {e}")),
                 },
-                None => warnings.push("No speaker/headphone device found; only your microphone is recorded.".into()),
+                None => Some("No speaker/headphone device found; only your microphone is recorded.".to_string()),
+            };
+            if let Some(p) = problem {
+                if !mic {
+                    let _ = ready_tx.send(Err(p));
+                    return;
+                }
+                warnings.push(p);
             }
         }
         drop(tx);

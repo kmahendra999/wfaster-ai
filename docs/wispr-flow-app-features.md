@@ -62,6 +62,7 @@ The **Ours** column says how wfaster covers each feature **offline**:
 | Rate this summary | Helpful / Not helpful | Later |
 | Bottom bar | **Resume** (continue recording into the same meeting) + "Ask anything, or type / for Skills" | MVP: Resume. Later: Ask |
 | Tasks | Action items stored as a per-meeting **Todos** list | MVP: homework checklist with done ticks |
+| (ours) Videos and lectures | Flow only takes notes for calls | **Done (0.1.6)**: a browser (YouTube, Coursera, NPTEL, ...) or video player playing sound for 30 s starts notes and captions, titled after the video; stops 2 min after it goes quiet; music sites skipped; Settings toggle "Take notes for videos and lectures" |
 | (ours) Live captions | Flow has none: the transcript is only in the Transcript tab | **Done (0.1.4)**: caption bar on top of the screen while notes are taken, lines labelled You / Others, "…" and level meters while someone talks, folds into a click-to-open "Transcribing" chip, appears and goes away with the call |
 
 ## 5. Insights

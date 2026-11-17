@@ -76,7 +76,8 @@ export interface MicApp {
 }
 
 export interface Status {
-  recording: { meetingId: number; startedAt: number; app: string | null } | null;
+  /** `mic`: your microphone is recorded too (not for notes on a video). */
+  recording: { meetingId: number; startedAt: number; app: string | null; mic?: boolean } | null;
   micApps: MicApp[];
   backlog: number;
   warnings: string[];
@@ -88,6 +89,8 @@ export interface Settings {
   autoDetect: boolean;
   autoStart: boolean;
   autoStop: boolean;
+  /** Also take notes when a video or lecture plays (browser or video player, 30 s, not music sites). */
+  autoVideos: boolean;
   /** Write the summary by itself when a meeting ends (off: only when the user clicks Write summary). */
   autoSummary: boolean;
   captureSystemAudio: boolean;
@@ -249,7 +252,7 @@ export interface ModelsInfo {
 }
 
 export type PromptPayload =
-  | { kind: "detected"; app: string }
+  | { kind: "detected"; app: string; video?: boolean }
   | { kind: "started"; app: string; meetingId: number }
   | { kind: "ready"; meetingId: number; title: string }
   | { kind: "transcript"; meetingId: number; title: string }

@@ -152,7 +152,7 @@ export default function Captions() {
         {behind && !ended && <span className="cc-behind" title="The transcript is a little behind and will catch up">catching up</span>}
         {!ended && (
           <span className="cc-meters">
-            <Meter side="me" a={live?.me} />
+            {rec.mic !== false && <Meter side="me" a={live?.me} />}
             <Meter side="others" a={live?.others} />
           </span>
         )}

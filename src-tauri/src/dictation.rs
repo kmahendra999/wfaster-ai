@@ -667,7 +667,7 @@ struct Rec {
 
 fn start(app: &AppHandle) -> Result<Rec> {
     let (tx, rx) = mpsc::channel::<(Track, Vec<f32>)>();
-    let (capture, _) = audio::start_capture(false, tx)?;
+    let (capture, _) = audio::start_capture(true, false, tx)?;
     let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16_000 * 30)));
     let buf = samples.clone();
     let wanted = {

@@ -39,6 +39,9 @@ pub struct Settings {
     pub auto_detect: bool,
     /// Start taking notes without asking when a meeting is detected.
     pub auto_start: bool,
+    /// Also take notes when a video or lecture plays (a browser or video player playing sound for 30 s, except on
+    /// music sites); the notes stop 2 minutes after it goes quiet.
+    pub auto_videos: bool,
     /// Stop and write notes when the meeting app releases the microphone.
     pub auto_stop: bool,
     /// When a meeting ends, the local AI writes the summary, key points and homework by itself. Off: only the
@@ -106,6 +109,7 @@ impl Default for Settings {
         Self {
             auto_detect: true,
             auto_start: true,
+            auto_videos: true,
             auto_stop: true,
             auto_summary: true,
             capture_system_audio: true,

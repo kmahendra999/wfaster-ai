@@ -88,6 +88,8 @@ pub struct Session {
     pub meeting_id: i64,
     pub started_at: i64,
     pub source_app: Option<String>,
+    /// The microphone is recorded ("You"); not for notes on a video.
+    pub mic: bool,
     capture: audio::Capture,
     proc: JoinHandle<()>,
 }
@@ -189,17 +191,20 @@ impl Session {
         meeting_id: i64,
         started_at: i64,
         source_app: Option<String>,
+        mic: bool,
         system_audio: bool,
         keep_audio: bool,
         offset_ms: i64,
     ) -> Result<(Self, Vec<String>)> {
         let (tx, rx) = mpsc::channel::<(Track, Vec<f32>)>();
-        let (capture, warnings) = audio::start_capture(system_audio, tx)?;
+        let (capture, warnings) = audio::start_capture(mic, system_audio, tx)?;
         let state = app.state::<AppState>();
         let live_tx = state.live_tx.clone();
         let backlog = state.backlog.clone();
+        // Without the microphone (notes for a video) there is no "You" track: no silent recording, no lines.
         let mut tracks: Vec<TrackState> = [Track::Me, Track::Others]
             .into_iter()
+            .filter(|t| mic || *t != Track::Me)
             .map(|t| TrackState {
                 track: t,
                 chunker: Chunker::default(),
@@ -230,7 +235,7 @@ impl Session {
                         let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt();
                         let i = track_index(track);
                         peaks[i] = peaks[i].max(rms);
-                        let ts = tracks.iter_mut().find(|t| t.track == track).unwrap();
+                        let Some(ts) = tracks.iter_mut().find(|t| t.track == track) else { continue };
                         let mut out = Vec::new();
                         // Keep every track on the wall clock: loopback sends nothing while the PC is silent.
                         let expected = now_samples.saturating_sub(samples.len() as u64);
@@ -259,7 +264,9 @@ impl Session {
                     reported = Instant::now();
                     let info = |track: Track| {
                         let i = track_index(track);
-                        let ts = tracks.iter().find(|t| t.track == track).unwrap();
+                        let Some(ts) = tracks.iter().find(|t| t.track == track) else {
+                            return json!({ "level": 0.0, "speaking": false, "pending": false });
+                        };
                         json!({
                             "level": meter_level(peaks[i]),
                             "speaking": ts.chunker.speaking() && ts.last_audio.elapsed() < Duration::from_millis(600),
@@ -291,7 +298,7 @@ impl Session {
             }
             let _ = live_tx.send(LiveJob::Finish { meeting_id });
         })?;
-        Ok((Session { meeting_id, started_at, source_app, capture, proc }, warnings))
+        Ok((Session { meeting_id, started_at, source_app, mic, capture, proc }, warnings))
     }
 
     /// Stops capture and waits until the last audio has been queued for transcription.
@@ -309,9 +316,14 @@ pub(crate) fn clean_text(text: &str, speech_ms: u32) -> Option<String> {
     for tag in ["[BLANK_AUDIO]", "[MUSIC]", "[Music]", "(music)", "[SOUND]", "[NOISE]", "[ Silence ]", "(silence)"] {
         t = t.replace(tag, " ");
     }
-    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = collapse_repeats(&t);
     let trimmed = t.trim_matches(|c: char| c == '[' || c == ']' || c == '(' || c == ')' || c.is_whitespace());
     if trimmed.is_empty() || ((t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')'))) {
+        return None;
+    }
+    // Stray vowel signs with no letters ("ू ू ू"): noise heard as Hindi.
+    let tokens: Vec<&str> = t.split_whitespace().collect();
+    if tokens.iter().filter(|w| w.chars().next().is_some_and(is_vowel_sign)).count() * 2 > tokens.len() {
         return None;
     }
     let norm: String = t.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
@@ -327,6 +339,41 @@ pub(crate) fn clean_text(text: &str, speech_ms: u32) -> Option<String> {
     Some(t)
 }
 
+/// A Devanagari (or generic combining) mark that can't start a word.
+fn is_vowel_sign(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x0900..=0x0903 | 0x093A..=0x093C | 0x093E..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963)
+}
+
+/// Whisper sometimes loops: "a base base base base base." -> "a base.", "I think so I think so I think so" ->
+/// "I think so". A word repeated 4+ times, or a phrase of up to 12 words 3+ times in a row, is kept once (its last
+/// copy, which carries the punctuation). "very very good" and a phrase said twice are left alone.
+fn collapse_repeats(text: &str) -> String {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let norm: Vec<String> = toks.iter().map(|t| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()).collect();
+    let mut out: Vec<&str> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    'next: while i < toks.len() {
+        for n in 1..=12 {
+            let pat = &norm[i..(i + n).min(toks.len())];
+            if pat.len() < n || pat.iter().any(|w| w.is_empty()) {
+                continue;
+            }
+            let mut reps = 1;
+            while i + (reps + 1) * n <= toks.len() && norm[i + reps * n..i + (reps + 1) * n] == *pat {
+                reps += 1;
+            }
+            if reps >= if n == 1 { 4 } else { 3 } {
+                out.extend_from_slice(&toks[i + (reps - 1) * n..i + reps * n]);
+                i += reps * n;
+                continue 'next;
+            }
+        }
+        out.push(toks[i]);
+        i += 1;
+    }
+    out.join(" ")
+}
+
 // ---------------------------------------------------------------- echo removal
 //
 // On laptop speakers the microphone also hears the other participants, so their words show up twice:
@@ -334,6 +381,12 @@ pub(crate) fn clean_text(text: &str, speech_ms: u32) -> Option<String> {
 // A "You" line whose words mostly appear in an "Others" line from the same moment is that echo.
 
 const ECHO_WINDOW_MS: i64 = 4_000;
+
+/// The same words as the line before it on the same side (`previous`: the end of that line).
+fn repeats_previous(text: &str, previous: &str) -> bool {
+    let w = words(text);
+    !w.is_empty() && w == words(previous)
+}
 
 pub fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
@@ -423,7 +476,10 @@ pub fn spawn_live_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
                     match res {
                         Ok(text) => {
                             let text = text.filter(|t| !crate::vocab::echoes_prompt(t, &glossary)).unwrap_or_default();
-                            if let Some(text) = clean_text(&text, chunk.speech_ms).map(|t| crate::vocab::apply_words(&t, &words_list)) {
+                            let text = clean_text(&text, chunk.speech_ms).map(|t| crate::vocab::apply_words(&t, &words_list));
+                            // Whisper is given the previous line as context and sometimes just repeats it.
+                            let text = text.filter(|t| !repeats_previous(t, &previous));
+                            if let Some(text) = text {
                                 let end_ms = chunk.start_ms + (chunk.samples.len() / 16) as i64;
                                 let start_ms = chunk.start_ms;
                                 let w = words(&text);
@@ -714,6 +770,29 @@ mod tests {
         // Improve transcript rewrites a summary the meeting has, and writes none it doesn't have.
         assert_eq!(PostJob::Refine { meeting_id: 7 }.plan(false, false, true), (7, true, true));
         assert_eq!(PostJob::Refine { meeting_id: 7 }.plan(false, false, false), (7, true, false));
+    }
+
+    /// Seen in a real lecture (NPTEL on YouTube): the live model looped on a word, repeated the line before, and
+    /// wrote stray Hindi vowel signs for noise.
+    #[test]
+    fn cleans_whisper_loops_repeats_and_stray_vowel_signs() {
+        let looped = "So, this is with a base base base base base base base base base base base base base base base.";
+        assert_eq!(clean_text(looped, 5_000).as_deref(), Some("So, this is with a base."));
+        assert_eq!(clean_text("I think so I think so I think so I think so", 5_000).as_deref(), Some("I think so"));
+        assert_eq!(clean_text("This is very very good.", 3_000).as_deref(), Some("This is very very good."));
+        let long_loop = "okay, so let us complete this list first and then, okay, so let us complete this list first and then, \
+                         okay, so let us complete this list first and then, okay, so let us complete";
+        assert_eq!(
+            clean_text(long_loop, 8_000).as_deref(),
+            Some("okay, so let us complete this list first and then, okay, so let us complete")
+        );
+        let asked_and_answered = "What is the difference between the two? The difference between the two is speed.";
+        assert_eq!(clean_text(asked_and_answered, 5_000).as_deref(), Some(asked_and_answered), "said twice is speech");
+        assert_eq!(clean_text("ू ू ू ू ू", 3_000), None);
+        assert_eq!(clean_text("नमस्ते दोस्तों, आज हम पढ़ेंगे।", 3_000).as_deref(), Some("नमस्ते दोस्तों, आज हम पढ़ेंगे।"));
+        assert!(repeats_previous("So, you have already read everything.", "So, you have already read everything."));
+        assert!(!repeats_previous("So, you have already read everything.", "How the fluid flows."));
+        assert!(!repeats_previous("Yes.", ""));
     }
 
     #[test]

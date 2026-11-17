@@ -115,7 +115,20 @@ export default function App() {
             <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 14v-4M8 17V7M12 20V4M16 17V7M20 14v-4" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none" /></svg>
           </span>
           <span className="brand-name">wfaster</span>
-          <span className="offline-chip" title="Everything runs on this PC. Nothing is sent to the internet.">Offline</span>
+          {/* What wfaster is doing now. (It used to say "Offline", which read as "not working".) */}
+          <span
+            className={`mode-chip ${recording ? "rec" : settings?.autoDetect === false ? "off" : ""}`}
+            title={
+              (recording
+                ? "Taking notes now."
+                : settings?.autoDetect === false
+                  ? "Automatic notes are off (Settings › Notetaker). Click Start notes to take notes."
+                  : `Notes start by themselves when a call${settings?.autoVideos === false ? "" : " or a video"} starts.`) +
+              " Everything runs on this PC; nothing is sent to the internet."
+            }
+          >
+            {recording ? "Taking notes" : settings?.autoDetect === false ? "Auto-detect off" : "Auto-detect on"}
+          </span>
         </div>
 
         <button className={`record-btn ${recording ? "is-recording" : ""}`} onClick={toggle} disabled={busy}>
@@ -143,8 +156,12 @@ export default function App() {
             <span>
               <span className="pulse" /> {meetingApps.map((a) => a.name).join(", ")} {meetingApps.length > 1 ? "are" : "is"} using the mic
             </span>
+          ) : settings?.autoDetect === false ? (
+            <span className="muted">Automatic notes are off</span>
           ) : (
-            <span className="muted">Watching for Zoom, Teams, Meet and other calls</span>
+            <span className="muted">
+              Watching for calls{settings?.autoVideos === false ? " (Zoom, Teams, Meet, …)" : " and videos (Zoom, Teams, Meet, YouTube, …)"}
+            </span>
           )}
         </div>
         {status?.warnings.map((w) => (
@@ -230,6 +247,7 @@ export default function App() {
             )}
             <ul className="how">
               <li><b>Detects meetings</b> by the microphone and the call's sound: Zoom, Teams, Google Meet or a call on any other website. Notes start and stop with the call.</li>
+              <li><b>Videos and lectures too</b>: when a video plays for 30 seconds (YouTube, Coursera, VLC, …), notes and captions start by themselves. Music is skipped.</li>
               <li><b>Records both sides</b>: your mic as “You”, the computer audio as “Others”. No bot joins the call.</li>
               <li><b>Live captions</b>: while notes are taken, a caption bar on top of your screen shows what is said, line by line, and stops when the call ends.</li>
               <li><b>Writes notes</b> with a local AI model when the call ends (or when you ask, if you turn that off): summary, key points, decisions, homework and open questions.</li>

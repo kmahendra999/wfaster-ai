@@ -57,15 +57,30 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn start_recording(app: &AppHandle, source_app: Option<String>) -> anyhow::Result<i64> {
-    begin_recording(app, source_app, None)
+    begin_recording(app, source_app, None, None, false)
+}
+
+/// Notes for a video or lecture ("YouTube"), titled after the video when its title is known.
+pub(crate) fn start_video_notes(app: &AppHandle, source: &str, title: Option<String>) -> anyhow::Result<i64> {
+    let id = begin_recording(app, Some(source.to_string()), None, Some(title.clone().unwrap_or_else(|| format!("{source} video"))), true)?;
+    // The video's own title is kept (the summary would otherwise rename the notes). Not if notes were already
+    // being taken: begin_recording then returns that meeting.
+    if let Some(t) = title {
+        let db = &app.state::<AppState>().db;
+        if db.get_meeting(id).ok().flatten().is_some_and(|m| m.title == t) {
+            let _ = db.rename_by_user(id, &t);
+        }
+    }
+    Ok(id)
 }
 
 /// "Resume": keep recording into an existing meeting; the new audio and transcript continue its timeline.
 pub fn resume_recording(app: &AppHandle, meeting_id: i64) -> anyhow::Result<i64> {
-    begin_recording(app, None, Some(meeting_id))
+    begin_recording(app, None, Some(meeting_id), None, false)
 }
 
-fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i64>) -> anyhow::Result<i64> {
+/// `video`: notes for a video or lecture record only the computer's sound (not the microphone).
+fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i64>, title: Option<String>, video: bool) -> anyhow::Result<i64> {
     let state = app.state::<AppState>();
     let mut session = state.session.lock().unwrap();
     if let Some(s) = session.as_ref() {
@@ -98,15 +113,17 @@ fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i
             (id, m.app.clone(), offset)
         }
         None => {
-            let title = match &source_app {
-                Some(a) => format!("{a} meeting"),
-                None => "Meeting notes".to_string(),
+            let title = match (title, &source_app) {
+                (Some(t), _) => t,
+                (None, Some(a)) => format!("{a} meeting"),
+                (None, None) => "Meeting notes".to_string(),
             };
             (state.db.create_meeting(&title, source_app.as_deref(), now)?, source_app, 0)
         }
     };
     // The session clock counts from the start of the meeting timeline, so a resumed meeting continues its timer.
-    match Session::start(app, id, now - offset_ms, source_app, settings.capture_system_audio, settings.keep_audio, offset_ms) {
+    let (mic, system_audio) = if video { (false, true) } else { (true, settings.capture_system_audio) };
+    match Session::start(app, id, now - offset_ms, source_app, mic, system_audio, settings.keep_audio, offset_ms) {
         Ok((s, warnings)) => {
             *session = Some(s);
             *state.warnings.lock().unwrap() = warnings;
@@ -589,7 +606,7 @@ struct Status {
 #[tauri::command]
 fn get_status(app: AppHandle, state: tauri::State<AppState>) -> Status {
     let recording = state.session.lock().unwrap().as_ref().map(|s| {
-        json!({ "meetingId": s.meeting_id, "startedAt": s.started_at, "app": s.source_app })
+        json!({ "meetingId": s.meeting_id, "startedAt": s.started_at, "app": s.source_app, "mic": s.mic })
     });
     Status {
         recording,

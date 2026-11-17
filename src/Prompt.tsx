@@ -21,8 +21,8 @@ export default function Prompt() {
   let actions: [string, () => void, boolean][] = [];
   switch (p.kind) {
     case "detected":
-      title = "Meeting detected";
-      body = `${p.app} is using your microphone. Take notes for this meeting?`;
+      title = p.video ? "Video playing" : "Meeting detected";
+      body = p.video ? `A video is playing in ${p.app}. Take notes for it?` : `${p.app} is using your microphone. Take notes for this meeting?`;
       actions = [
         // The card stays up until notes have started, so a failure (missing model, busy microphone) is shown on it.
         ["Take notes", async () => { try { const id = await api.start(p.app); close(); api.openMeeting(id); } catch (e) { setP({ kind: "error", message: String(e) }); } }, true],
