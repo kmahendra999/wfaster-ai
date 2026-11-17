@@ -195,6 +195,7 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
         <Select k="notesHotkey" label="Start / stop notes shortcut" options={NOTES_HOTKEYS} hint="Works from any app, even when wfaster is in the tray." />
         {status?.hotkeyWarning && <div className="warn">{status.hotkeyWarning}</div>}
         <Toggle k="showLiveTranscript" label="Show live transcript" hint="See the words appear while the meeting is recorded. Off: the transcript is still written, just not shown until the end." />
+        <Toggle k="liveCaptions" label="Live captions" hint="While notes are taken, a caption bar on top of your screen shows what is said, line by line. Drag it anywhere; – makes it a small Transcribing chip, click the chip to open it again." />
         <Toggle k="hideFromCapture" label="Hide wfaster from screen sharing" hint="wfaster's windows won't appear in screenshots, recordings or when you share your screen. Always tell people before you record them." />
         <Toggle k="launchAtLogin" label="Start wfaster when Windows starts" hint="Runs quietly in the tray so no meeting is missed." />
         <div className="row">

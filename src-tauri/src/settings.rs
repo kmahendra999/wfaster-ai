@@ -77,6 +77,8 @@ pub struct Settings {
     pub max_recording_minutes: u32,
     /// Show the transcript while the meeting is being recorded.
     pub show_live_transcript: bool,
+    /// While notes are taken, a caption bar on top of the screen shows what is said, line by line.
+    pub live_captions: bool,
     /// Keep wfaster's windows out of screenshots and screen sharing.
     pub hide_from_capture: bool,
     /// Global shortcut that starts/stops notes: "win+alt+m" | "ctrl+alt+m" | "ctrl+shift+m" | "off".
@@ -119,6 +121,7 @@ impl Default for Settings {
             dictation_model: DICTATION_LLM_DEFAULT.into(),
             max_recording_minutes: 180,
             show_live_transcript: true,
+            live_captions: true,
             hide_from_capture: false,
             notes_hotkey: "win+alt+m".into(),
             my_languages: vec!["en".into(), "hi".into()],

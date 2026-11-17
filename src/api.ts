@@ -106,6 +106,8 @@ export interface Settings {
   dictationModel: string;
   maxRecordingMinutes: number;
   showLiveTranscript: boolean;
+  /** A caption bar on top of the screen shows what is said while notes are taken. */
+  liveCaptions: boolean;
   hideFromCapture: boolean;
   notesHotkey: string;
   /** Languages the user speaks (Whisper codes); other scripts are treated as a misdetection or noise. */
@@ -209,6 +211,32 @@ export function codeToVk(code: string): number | null {
 export const hotkeyLabel = (s: Pick<Settings, "dictationHotkey" | "dictationHotkeyLabel">) =>
   s.dictationHotkeyLabel || HOTKEYS.find(([v]) => v === s.dictationHotkey)?.[1] || s.dictationHotkey;
 
+/** Live activity of one side of the call (sent ~5 times a second while notes are taken). */
+export interface TrackActivity {
+  /** Loudness 0..1. */
+  level: number;
+  /** Someone is talking on this side right now. */
+  speaking: boolean;
+  /** Words heard on this side are still being transcribed. */
+  pending: boolean;
+}
+
+export interface Activity {
+  meetingId: number;
+  me: TrackActivity;
+  others: TrackActivity;
+}
+
+/** "Others are speaking…", "Transcribing…", or null when all is quiet. */
+export function activityText(a: Activity | null): string | null {
+  if (!a) return null;
+  const talking = [a.me.speaking && "You", a.others.speaking && "Others"].filter(Boolean) as string[];
+  if (talking.length === 2) return "You and Others are speaking…";
+  if (talking.length === 1) return talking[0] === "You" ? "You are speaking…" : "Others are speaking…";
+  if (a.me.pending || a.others.pending) return "Transcribing…";
+  return null;
+}
+
 export interface ModelsInfo {
   folder: string;
   files: { name: string; size: number }[];
@@ -254,6 +282,8 @@ export const api = {
   hidePrompt: () => invoke<void>("hide_prompt"),
   openMeeting: (id: number) => invoke<void>("open_meeting", { id }),
   dictations: () => invoke<Dictation[]>("list_dictations"),
+  captions: () => invoke<{ collapsed: boolean; shown: boolean }>("get_captions"),
+  setCaptionsCollapsed: (collapsed: boolean) => invoke<void>("set_captions_collapsed", { collapsed }),
   deleteDictation: (id: number) => invoke<void>("delete_dictation", { id }),
 };
 

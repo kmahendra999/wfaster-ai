@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type MeetingDetail, type Segment } from "./api";
+import { activityText, api, fmtClock, fmtDuration, on, STATUS_TEXT, timeLabel, type Activity, type MeetingDetail, type Segment } from "./api";
 
 interface Props {
   id: number;
@@ -49,6 +49,7 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
   const [searching, setSearching] = useState(false);
   const [editSeg, setEditSeg] = useState<{ id: number; text: string } | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [activity, setActivity] = useState<{ text: string | null; at: number } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const thoughtsLoaded = useRef(false);
@@ -81,6 +82,12 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
       }),
       on<{ id: number }>("meeting-updated", (p) => p.id === id && load()),
       on<{ id: number; done: number; total: number }>("refine-progress", (p) => p.id === id && setProgress({ done: p.done, total: p.total })),
+      // ~5 events a second: re-render (the whole transcript) only when the text changes, or once a second to stay fresh.
+      on<Activity>("meeting-activity", (a) => {
+        if (a.meetingId !== id) return;
+        const text = activityText(a);
+        setActivity((prev) => (prev && prev.text === text && Date.now() - prev.at < 1000 ? prev : { text, at: Date.now() }));
+      }),
     ];
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => {
@@ -349,7 +356,12 @@ export default function MeetingView({ id, recording, otherRecording, showLive, o
                 </div>
               ))
             )}
-            {m.status === "recording" && showLive && segments.length > 0 && <div className="listening"><span className="pulse" /> Listening</div>}
+            {m.status === "recording" && showLive && (
+              <div className="listening" aria-live="polite">
+                <span className="pulse" />{" "}
+                {activity?.text && now - activity.at < 2500 ? <span className="speaking-now">{activity.text}</span> : "Listening"}
+              </div>
+            )}
           </div>
         </div>
       )}

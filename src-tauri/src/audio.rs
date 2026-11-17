@@ -230,6 +230,16 @@ impl Chunker {
         self.pos
     }
 
+    /// Someone is talking on this track right now (speech in the last ~1 s).
+    pub fn speaking(&self) -> bool {
+        self.speech_frames >= 5 && self.trailing_silence < 34
+    }
+
+    /// Speech has been heard that is not yet in a chunk (it is sent at the next pause).
+    pub fn pending(&self) -> bool {
+        self.speech_frames >= MIN_SPEECH_FRAMES
+    }
+
     pub fn feed(&mut self, samples: &[f32], out: &mut Vec<Chunk>) {
         self.partial.extend_from_slice(samples);
         let mut off = 0;
@@ -391,6 +401,24 @@ mod tests {
         c.feed(&tone(1_000, 0.2), &mut out);
         c.flush(&mut out);
         assert_eq!(out.len(), 2);
+    }
+
+    /// The caption bar shows "…" for a speaker from the first word until their line is sent for transcription.
+    #[test]
+    fn chunker_says_when_someone_is_talking_and_words_are_waiting() {
+        let mut c = Chunker::default();
+        let mut out = Vec::new();
+        c.feed(&vec![0.0; 16_000], &mut out);
+        assert!(!c.speaking() && !c.pending());
+        c.feed(&tone(1_500, 0.2), &mut out);
+        assert!(c.speaking() && c.pending(), "talking");
+        c.feed(&vec![0.0; 24_000], &mut out); // 1.5 s pause: no longer talking, the short line is still held back
+        assert!(!c.speaking() && c.pending());
+        assert!(out.is_empty());
+        c.feed(&tone(3_000, 0.2), &mut out);
+        c.feed(&vec![0.0; 16_000], &mut out); // pause -> the line is sent
+        assert_eq!(out.len(), 1);
+        assert!(!c.speaking() && !c.pending(), "nothing left waiting");
     }
 
     #[test]

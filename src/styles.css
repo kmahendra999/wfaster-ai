@@ -357,3 +357,67 @@ mark { background: var(--warn-soft); color: inherit; border-radius: 3px; padding
 .lang-chips button { padding: 2px 10px; border-radius: 99px; font-size: 12px; }
 .lang-chips button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 @media (max-width: 720px) { .vocab-add { grid-template-columns: 1fr; } .stats-4 { grid-template-columns: repeat(2, 1fr); } }
+
+/* ---------- live captions window */
+/* Always dark, like TV captions: readable over any app. The window is transparent around the rounded bar. */
+html[data-window="captions"], html[data-window="captions"] body, html[data-window="captions"] #root { background: transparent; }
+html[data-window="captions"] #root { padding: 6px; }
+.cc, .cc-chip {
+  height: 100%; background: rgb(17 19 23 / 90%); color: #f2f4f7; box-shadow: 0 2px 10px rgb(0 0 0 / 35%);
+  user-select: none; cursor: default;
+}
+.cc { display: flex; flex-direction: column; border-radius: 14px; overflow: hidden; }
+.cc-head { display: flex; align-items: center; gap: 10px; padding: 8px 10px 2px 14px; font-size: 12px; color: #a9b0b9; min-width: 0; }
+.cc-dot { width: 8px; height: 8px; border-radius: 50%; background: #ff5c5c; animation: blink 1.4s infinite; flex-shrink: 0; }
+.cc-dot.ended { background: #2bb3a3; animation: none; }
+.cc-title { font-weight: 600; color: #e8eaed; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.cc-time { font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.cc-behind { color: #f0b44c; white-space: nowrap; }
+.cc-meters { display: flex; gap: 12px; margin-left: auto; flex-shrink: 0; }
+.cc-meter { display: inline-flex; align-items: center; gap: 5px; }
+.cc-meter.talking { color: #e8eaed; }
+.cc-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; }
+.cc-bars i { width: 3px; border-radius: 1px; background: #474e58; }
+.cc-bars i:nth-child(1) { height: 4px; }
+.cc-bars i:nth-child(2) { height: 6px; }
+.cc-bars i:nth-child(3) { height: 9px; }
+.cc-bars i:nth-child(4) { height: 11px; }
+.cc-bars i.on { background: #f2f4f7; }
+.cc-me .cc-bars i.on { background: #7ea2ff; }
+.cc-others .cc-bars i.on { background: #2bb3a3; }
+.cc-actions { display: flex; gap: 4px; flex-shrink: 0; margin-left: auto; }
+.cc-meters + .cc-actions { margin-left: 0; }
+.cc button {
+  background: rgb(255 255 255 / 8%); border: 1px solid rgb(255 255 255 / 14%); color: #e8eaed;
+  padding: 1px 10px; font-size: 12px; border-radius: 6px; line-height: 1.5;
+}
+.cc button:hover:not(:disabled) { background: rgb(255 255 255 / 16%); border-color: rgb(255 255 255 / 26%); }
+.cc button.cc-stop { color: #ff9a9a; }
+.cc button.cc-icon { padding: 1px 8px; font-weight: 700; }
+.cc-lines {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden;
+  padding: 0 16px 10px; margin-top: 4px; font-size: 16px; line-height: 1.42; font-weight: 500;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 26px); mask-image: linear-gradient(to bottom, transparent 0, #000 26px);
+}
+.cc-line { margin: 0; overflow-wrap: anywhere; }
+.cc-who { font-size: 11px; font-weight: 700; margin-right: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+.cc-me .cc-who { color: #7ea2ff; }
+.cc-others .cc-who { color: #2bb3a3; }
+.cc-hint { color: #a9b0b9; font-size: 14px; }
+.cc-warn { color: #f0b44c; }
+.cc-typing { display: inline-flex; gap: 3px; margin-left: 7px; vertical-align: middle; }
+.cc-typing i { width: 5px; height: 5px; border-radius: 50%; background: #c3c9d1; animation: cc-bounce 1.2s infinite; }
+.cc-typing i:nth-child(2) { animation-delay: 0.15s; }
+.cc-typing i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes cc-bounce { 0%, 60%, 100% { opacity: 0.35; transform: none; } 30% { opacity: 1; transform: translateY(-3px); } }
+.cc-chip { display: flex; align-items: center; gap: 9px; padding: 0 14px; border-radius: 99px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.cc-chip:hover { background: rgb(30 33 38 / 94%); }
+.cc-chip .cc-time { color: #a9b0b9; font-weight: 500; }
+.cc-chip-text { white-space: nowrap; }
+.cc-chip-cc { margin-left: auto; font-size: 10px; font-weight: 800; border: 1.5px solid currentColor; border-radius: 4px; padding: 0 3px; color: #a9b0b9; line-height: 1.3; }
+@media (prefers-reduced-motion: reduce) {
+  .cc-dot, .cc-typing i { animation: none; }
+}
+
+/* ---------- meeting page: who is talking right now */
+.listening .speaking-now { color: var(--text); font-weight: 600; }

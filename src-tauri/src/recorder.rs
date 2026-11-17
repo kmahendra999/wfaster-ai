@@ -17,6 +17,38 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc::UnboundedSender;
 
+/// Chunks of each track (me, others) waiting for or in transcription: the caption bar shows "…" for a speaker
+/// whose words are on the way.
+static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn track_index(track: Track) -> usize {
+    match track {
+        Track::Me => 0,
+        Track::Others => 1,
+    }
+}
+
+fn chunk_done(track: Track) {
+    let q = &QUEUED[track_index(track)];
+    let mut n = q.load(Ordering::SeqCst);
+    while n > 0 {
+        match q.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// Loudness 0..1 for the caption bar's meters, from the RMS of a block of samples: -50 dB (room noise) is 0,
+/// -10 dB is 1. On a decibel scale, because a call played at low volume reaches the loopback at -40 to -30 dB and
+/// barely moved a linear meter (seen in testing).
+pub(crate) fn meter_level(rms: f32) -> f32 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 50.0) / 40.0).clamp(0.0, 1.0)
+}
+
 pub enum LiveJob {
     Chunk { meeting_id: i64, track: Track, chunk: Chunk },
     Finish { meeting_id: i64 },
@@ -152,12 +184,17 @@ impl Session {
             })
             .collect();
         let t0 = Instant::now();
+        let app_h = app.clone();
         let proc = std::thread::Builder::new().name("recorder".into()).spawn(move || {
             let mut flushed = Instant::now();
+            // Live activity for the caption bar and the meeting page: loudness, who is talking, words on the way.
+            let mut peaks = [0f32; 2];
+            let mut reported = Instant::now();
             let send = |track: Track, chunks: Vec<Chunk>| {
                 for mut chunk in chunks {
                     chunk.start_ms += offset_ms;
                     backlog.fetch_add(1, Ordering::SeqCst);
+                    QUEUED[track_index(track)].fetch_add(1, Ordering::SeqCst);
                     let _ = live_tx.send(LiveJob::Chunk { meeting_id, track, chunk });
                 }
             };
@@ -166,6 +203,9 @@ impl Session {
                 let now_samples = (t0.elapsed().as_millis() as u64) * 16;
                 match msg {
                     Ok((track, samples)) => {
+                        let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+                        let i = track_index(track);
+                        peaks[i] = peaks[i].max(rms);
                         let ts = tracks.iter_mut().find(|t| t.track == track).unwrap();
                         let mut out = Vec::new();
                         // Keep every track on the wall clock: loopback sends nothing while the PC is silent.
@@ -190,6 +230,22 @@ impl Session {
                             let _ = w.flush();
                         }
                     }
+                }
+                if reported.elapsed() >= Duration::from_millis(200) {
+                    reported = Instant::now();
+                    let info = |track: Track| {
+                        let i = track_index(track);
+                        let ts = tracks.iter().find(|t| t.track == track).unwrap();
+                        json!({
+                            "level": meter_level(peaks[i]),
+                            "speaking": ts.chunker.speaking() && ts.last_audio.elapsed() < Duration::from_millis(600),
+                            "pending": ts.chunker.pending() || QUEUED[i].load(Ordering::SeqCst) > 0,
+                        })
+                    };
+                    let payload = json!({ "meetingId": meeting_id, "me": info(Track::Me), "others": info(Track::Others) });
+                    peaks = [0.0; 2];
+                    let _ = app_h.emit_to("captions", "meeting-activity", &payload);
+                    let _ = app_h.emit_to("main", "meeting-activity", &payload);
                 }
                 // A track that went quiet: advance it with silence so pending speech gets emitted promptly.
                 for ts in tracks.iter_mut() {
@@ -339,6 +395,7 @@ pub fn spawn_live_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
                     let prompt = format!("{glossary} {previous}").trim().to_string();
                     let res = state.engines.transcribe_checked(&model, &chunk.samples, &lang, &prompt, &langs).await;
                     state.backlog.fetch_sub(1, Ordering::SeqCst);
+                    chunk_done(track);
                     match res {
                         Ok(text) => {
                             let text = text.filter(|t| !crate::vocab::echoes_prompt(t, &glossary)).unwrap_or_default();
@@ -601,6 +658,15 @@ mod tests {
         let kept = drop_echoes(segs);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[1].3, "Sure, I will do it tonight.");
+    }
+
+    #[test]
+    fn caption_meters_show_quiet_calls_and_not_room_noise() {
+        assert_eq!(meter_level(0.0), 0.0);
+        assert!(meter_level(0.002) < 0.08, "room noise stays dark");
+        assert!(meter_level(0.012) > 0.2, "a quiet call lights two bars");
+        assert!(meter_level(0.1) > 0.6, "normal speech lights all four");
+        assert_eq!(meter_level(2.0), 1.0);
     }
 
     #[test]

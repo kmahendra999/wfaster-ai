@@ -409,7 +409,10 @@ pub fn spawn(app: AppHandle) {
                             match crate::start_recording(&app, Some(c.name.clone())) {
                                 Ok(id) => {
                                     recording_browser = c.browser.clone();
-                                    crate::show_prompt(&app, json!({ "kind": "started", "app": c.name, "meetingId": id }))
+                                    // The caption bar (if on) already says notes are being taken, with a Stop button.
+                                    if !settings.live_captions {
+                                        crate::show_prompt(&app, json!({ "kind": "started", "app": c.name, "meetingId": id }))
+                                    }
                                 }
                                 Err(e) => crate::show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") })),
                             }
@@ -435,7 +438,20 @@ pub fn spawn(app: AppHandle) {
                             crate::stop_recording(&app);
                         }
                     }
-                    Some(None) => {}
+                    Some(None) => {
+                        // Notes started by hand before or during a call: follow the call once it is seen, so the
+                        // notes also stop by themselves when it ends.
+                        if settings.auto_detect {
+                            if let Some(c) = calls.first() {
+                                if crate::adopt_call(&app, &c.name) {
+                                    suppressed.insert(&c.name);
+                                    recording_browser = c.browser.clone();
+                                    seen_in_call = true;
+                                    gone_since = None;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         })

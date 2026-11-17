@@ -199,6 +199,16 @@ impl Db {
         Ok(())
     }
 
+    /// Notes started by hand turned out to be for a call in `app`: remember the app, and name the meeting after it
+    /// unless it already has a real name.
+    pub fn adopt_app(&self, id: i64, app: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE meetings SET app = ?2, title = CASE WHEN title_by_user = 0 AND title = 'Meeting notes' THEN ?3 ELSE title END WHERE id = ?1",
+            params![id, app, format!("{app} meeting")],
+        )?;
+        Ok(())
+    }
+
     pub fn title_by_user(&self, id: i64) -> Result<bool> {
         let v: i64 = self.conn().query_row("SELECT title_by_user FROM meetings WHERE id = ?1", params![id], |r| r.get(0))?;
         Ok(v != 0)
@@ -477,6 +487,22 @@ mod tests {
         assert!(!db.title_by_user(id).unwrap());
         db.rename_by_user(id, "Budget review").unwrap();
         assert!(db.title_by_user(id).unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn notes_started_by_hand_take_the_name_of_the_call_they_turn_out_to_be() {
+        let (path, db) = temp_db("adopt");
+        let id = db.create_meeting("Meeting notes", None, 1).unwrap();
+        db.adopt_app(id, "Zoom").unwrap();
+        let m = db.get_meeting(id).unwrap().unwrap();
+        assert_eq!((m.title.as_str(), m.app.as_deref()), ("Zoom meeting", Some("Zoom")));
+        let named = db.create_meeting("Meeting notes", None, 1).unwrap();
+        db.rename_by_user(named, "Budget review").unwrap();
+        db.adopt_app(named, "Google Meet").unwrap();
+        let m = db.get_meeting(named).unwrap().unwrap();
+        assert_eq!((m.title.as_str(), m.app.as_deref()), ("Budget review", Some("Google Meet")));
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

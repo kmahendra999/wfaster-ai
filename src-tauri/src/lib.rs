@@ -18,12 +18,12 @@ use recorder::{LiveJob, PostJob, Session};
 use serde::Serialize;
 use serde_json::{json, Value};
 use settings::Settings;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent, Wry};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -41,6 +41,8 @@ pub struct AppState {
     warnings: Mutex<Vec<String>>,
     /// Set when the start/stop-notes shortcut could not be registered.
     hotkey_warning: Mutex<Option<String>>,
+    /// Where the caption bar sits and whether it is folded into the small chip (saved between meetings).
+    captions: Mutex<CaptionsPlace>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -134,8 +136,25 @@ fn begin_recording(app: &AppHandle, source_app: Option<String>, resume: Option<i
         }
     });
     status_changed(app);
+    show_captions(app);
     let _ = app.emit("meeting-updated", json!({ "id": id }));
     Ok(id)
+}
+
+/// Notes started by hand (or resumed) before or during a call: once the call is detected, the notes follow it, so
+/// they stop when it ends and are named after it. Returns false if there is nothing to adopt.
+pub(crate) fn adopt_call(app: &AppHandle, name: &str) -> bool {
+    let state = app.state::<AppState>();
+    let id = {
+        let mut session = state.session.lock().unwrap();
+        let Some(s) = session.as_mut().filter(|s| s.source_app.is_none()) else { return false };
+        s.source_app = Some(name.to_string());
+        s.meeting_id
+    };
+    let _ = state.db.adopt_app(id, name);
+    status_changed(app);
+    let _ = app.emit("meeting-updated", json!({ "id": id }));
+    true
 }
 
 /// Meetings whose notes were cut short by a quit, crash or update are finished at the next start. With the
@@ -173,6 +192,7 @@ pub fn stop_recording(app: &AppHandle) {
     session.stop();
     state.warnings.lock().unwrap().clear();
     status_changed(app);
+    end_captions(app);
     let _ = app.emit("meeting-updated", json!({ "id": id }));
 }
 
@@ -221,7 +241,9 @@ pub(crate) fn toggle_recording(app: &AppHandle) {
             stop_recording(&app);
         } else {
             match start_recording(&app, None) {
-                Ok(id) => show_prompt(&app, json!({ "kind": "started", "app": "", "meetingId": id })),
+                // With live captions on, the caption bar says notes are being taken (with Stop); no card needed.
+                Ok(id) if !captions_on(&app) => show_prompt(&app, json!({ "kind": "started", "app": "", "meetingId": id })),
+                Ok(_) => {}
                 Err(e) => show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") })),
             }
         }
@@ -230,7 +252,7 @@ pub(crate) fn toggle_recording(app: &AppHandle) {
 
 /// Keeps wfaster's windows out of screenshots and screen sharing (Windows capture exclusion) when enabled.
 fn apply_capture_protection(app: &AppHandle, hide: bool) {
-    for label in ["main", "prompt", "pill"] {
+    for label in ["main", "prompt", "pill", "captions"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_content_protected(hide);
         }
@@ -316,6 +338,11 @@ fn spawn_window_watchdog(app: AppHandle) {
                     force_hide(&w);
                 }
             }
+            if let Some(w) = app.get_webview_window("captions") {
+                if !CAPTIONS_SHOWN.load(Ordering::SeqCst) && w.is_visible().unwrap_or(false) {
+                    force_hide(&w);
+                }
+            }
         })
         .expect("watchdog thread");
 }
@@ -351,6 +378,152 @@ pub fn notify_notes_ready(app: &AppHandle, id: i64) {
     let state = app.state::<AppState>();
     let title = state.db.get_meeting(id).ok().flatten().map(|m| m.title).unwrap_or_default();
     show_prompt(app, json!({ "kind": "ready", "meetingId": id, "title": title }));
+}
+
+// ---------------------------------------------------------------- live captions
+//
+// While notes are taken, a caption bar floats above the other windows (bottom centre by default, draggable) and
+// shows what is said, line by line, with who said it. It can be folded into a small "Transcribing" chip; a click
+// on the chip opens it again. It appears when notes start (also when a call is detected and notes start on their
+// own) and goes away a few seconds after they stop.
+
+/// The caption bar should be on screen (the window watchdog hides it otherwise).
+static CAPTIONS_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Bumped whenever the caption bar is shown or hidden, so a delayed hide only hides the bar it was meant for.
+static CAPTIONS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Logical sizes of the caption bar and of the folded chip.
+const CAPTIONS_SIZE: (f64, f64) = (680.0, 156.0);
+const CHIP_SIZE: (f64, f64) = (250.0, 52.0);
+/// Distance of the bar from the bottom of the screen (above the taskbar), logical px.
+const CAPTIONS_MARGIN: f64 = 72.0;
+/// How long "Meeting ended" stays up after notes stop.
+const CAPTIONS_LINGER: Duration = Duration::from_secs(6);
+
+#[derive(Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CaptionsPlace {
+    /// Centre x and bottom y of the bar or chip, in physical screen pixels, once it has been on screen.
+    anchor: Option<(i32, i32)>,
+    collapsed: bool,
+}
+
+/// A screen's work area (without the taskbar) in physical pixels, and its scale factor.
+#[derive(Clone, Copy, Debug)]
+struct Area {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: f64,
+}
+
+impl Area {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y > self.y && y <= self.y + self.h
+    }
+}
+
+/// Position and size (physical px) of the caption bar or chip: where the user left it if that point is still on a
+/// screen, else bottom centre of the main screen. Always kept fully on that screen.
+fn captions_rect(place: &CaptionsPlace, areas: &[Area], primary: usize) -> (i32, i32, i32, i32) {
+    let found = place.anchor.and_then(|(x, y)| areas.iter().find(|a| a.contains(x, y)).map(|a| (*a, x, y)));
+    let (area, cx, bottom) = match found {
+        Some(f) => f,
+        None => {
+            let a = areas.get(primary).or(areas.first()).copied().unwrap_or(Area { x: 0, y: 0, w: 1920, h: 1040, scale: 1.0 });
+            (a, a.x + a.w / 2, a.y + a.h - (CAPTIONS_MARGIN * a.scale).round() as i32)
+        }
+    };
+    let (lw, lh) = if place.collapsed { CHIP_SIZE } else { CAPTIONS_SIZE };
+    let (w, h) = (((lw * area.scale).round() as i32).min(area.w), ((lh * area.scale).round() as i32).min(area.h));
+    let x = (cx - w / 2).clamp(area.x, area.x + area.w - w);
+    let y = (bottom - h).clamp(area.y, area.y + area.h - h);
+    (x, y, w, h)
+}
+
+fn captions_on(app: &AppHandle) -> bool {
+    app.state::<AppState>().settings.read().unwrap().live_captions
+}
+
+fn place_captions(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("captions") else { return };
+    let monitors = w.available_monitors().unwrap_or_default();
+    let primary_pos = w.primary_monitor().ok().flatten().map(|m| *m.position());
+    let areas: Vec<Area> = monitors
+        .iter()
+        .map(|m| {
+            let a = m.work_area();
+            Area { x: a.position.x, y: a.position.y, w: a.size.width as i32, h: a.size.height as i32, scale: m.scale_factor() }
+        })
+        .collect();
+    let primary = monitors.iter().position(|m| Some(*m.position()) == primary_pos).unwrap_or(0);
+    let place = *app.state::<AppState>().captions.lock().unwrap();
+    let (x, y, width, height) = captions_rect(&place, &areas, primary);
+    let _ = w.set_size(PhysicalSize::new(width as u32, height as u32));
+    let _ = w.set_position(PhysicalPosition::new(x, y));
+}
+
+/// The caption bar moved (dragged by the user, or placed by wfaster): remember where (centre x, bottom y), so it
+/// keeps that place when it is folded or opened and at the next meeting.
+fn captions_moved(app: &AppHandle, w: &tauri::Window, pos: PhysicalPosition<i32>) {
+    if !CAPTIONS_SHOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(size) = w.outer_size() {
+        app.state::<AppState>().captions.lock().unwrap().anchor = Some((pos.x + size.width as i32 / 2, pos.y + size.height as i32));
+    }
+}
+
+fn save_captions_place(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let place = *state.captions.lock().unwrap();
+    if let Ok(v) = serde_json::to_string(&place) {
+        let _ = state.db.set_kv("captions", &v);
+    }
+}
+
+/// Shows the caption bar for the meeting being recorded (if live captions are on).
+fn show_captions(app: &AppHandle) {
+    if !captions_on(app) {
+        return;
+    }
+    CAPTIONS_GEN.fetch_add(1, Ordering::SeqCst);
+    let was_shown = CAPTIONS_SHOWN.swap(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("captions") {
+        if !was_shown {
+            place_captions(app);
+        }
+        let _ = w.show();
+    }
+    let _ = app.emit_to("captions", "captions", json!({ "state": "live" }));
+}
+
+fn hide_captions(app: &AppHandle) {
+    CAPTIONS_GEN.fetch_add(1, Ordering::SeqCst);
+    if !CAPTIONS_SHOWN.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    save_captions_place(app);
+    if let Some(w) = app.get_webview_window("captions") {
+        let _ = w.hide();
+    }
+}
+
+/// Notes stopped: the bar says "Meeting ended · writing your notes" for a few seconds, then goes away.
+fn end_captions(app: &AppHandle) {
+    if !CAPTIONS_SHOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let generation = CAPTIONS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = app.emit_to("captions", "captions", json!({ "state": "ended" }));
+    let h = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CAPTIONS_LINGER);
+        if CAPTIONS_GEN.load(Ordering::SeqCst) == generation && h.state::<AppState>().session.lock().unwrap().is_none() {
+            hide_captions(&h);
+        }
+    });
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -580,7 +753,16 @@ fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settin
     dictation::set_paste_last(settings.paste_last_shortcut);
     apply_capture_protection(&app, settings.hide_from_capture);
     apply_notes_hotkey(&app, &settings.notes_hotkey);
+    let captions = settings.live_captions;
     *state.settings.write().unwrap() = settings;
+    // Live captions switched on or off during a meeting.
+    if state.session.lock().unwrap().is_some() {
+        if captions {
+            show_captions(&app);
+        } else {
+            hide_captions(&app);
+        }
+    }
     let _ = app.emit("status-changed", ());
     dictation::warm_up(&app);
     Ok(())
@@ -659,6 +841,21 @@ fn open_models_folder(app: AppHandle) -> CmdResult<()> {
 }
 
 #[tauri::command]
+fn get_captions(state: tauri::State<AppState>) -> Value {
+    json!({ "collapsed": state.captions.lock().unwrap().collapsed, "shown": CAPTIONS_SHOWN.load(Ordering::SeqCst) })
+}
+
+/// Folds the caption bar into the small chip, or opens it again; it keeps its place on the screen.
+#[tauri::command]
+fn set_captions_collapsed(app: AppHandle, collapsed: bool) {
+    app.state::<AppState>().captions.lock().unwrap().collapsed = collapsed;
+    if CAPTIONS_SHOWN.load(Ordering::SeqCst) {
+        place_captions(&app);
+    }
+    save_captions_place(&app);
+}
+
+#[tauri::command]
 fn get_prompt(state: tauri::State<AppState>) -> Option<Value> {
     state.prompt.lock().unwrap().clone()
 }
@@ -696,6 +893,37 @@ fn handle_cli(app: &AppHandle, args: &[String]) -> bool {
     false
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{captions_rect, Area, CaptionsPlace};
+
+    const MAIN: Area = Area { x: 0, y: 0, w: 3840, h: 2088, scale: 2.0 };
+    const LEFT: Area = Area { x: -1920, y: 0, w: 1920, h: 1040, scale: 1.0 };
+
+    #[test]
+    fn the_caption_bar_starts_bottom_centre_above_the_taskbar() {
+        let (x, y, w, h) = captions_rect(&CaptionsPlace::default(), &[LEFT, MAIN], 1);
+        assert_eq!((w, h), (1360, 312));
+        assert_eq!(x, (3840 - 1360) / 2);
+        assert_eq!(y + h, 2088 - 144);
+    }
+
+    #[test]
+    fn the_caption_bar_keeps_its_place_when_folded_and_stays_on_screen() {
+        // Dragged to the left screen: folding keeps the centre and the bottom edge.
+        let place = CaptionsPlace { anchor: Some((-960, 900)), collapsed: true };
+        let (x, y, w, h) = captions_rect(&place, &[LEFT, MAIN], 1);
+        assert_eq!((x + w / 2, y + h, w, h), (-960, 900, 250, 52));
+        // Dragged against the right edge: opening it again keeps it fully on the screen.
+        let place = CaptionsPlace { anchor: Some((3800, 2000)), collapsed: false };
+        let (x, _, w, _) = captions_rect(&place, &[LEFT, MAIN], 1);
+        assert_eq!(x + w, 3840);
+        // That screen is gone (laptop undocked): back to the default place on the main screen.
+        let place = CaptionsPlace { anchor: Some((-960, 900)), collapsed: false };
+        assert_eq!(captions_rect(&place, &[MAIN], 0), captions_rect(&CaptionsPlace::default(), &[MAIN], 0));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -719,6 +947,8 @@ pub fn run() {
                     db.set_kv("settings", &serde_json::to_string(&settings)?)?;
                 }
             }
+            let captions_place: CaptionsPlace =
+                db.get_kv("captions")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
             let (post_tx, post_rx) = tokio::sync::mpsc::unbounded_channel();
             app.manage(AppState {
@@ -734,6 +964,7 @@ pub fn run() {
                 tray_toggle: Mutex::new(None),
                 warnings: Mutex::new(Vec::new()),
                 hotkey_warning: Mutex::new(None),
+                captions: Mutex::new(captions_place),
             });
             apply_capture_protection(&handle, settings.hide_from_capture);
             // "Start wfaster when Windows starts": (re)write the per-user startup entry so it points at this copy
@@ -773,12 +1004,14 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Closing a window keeps the app in the tray so meetings are still detected.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            WindowEvent::Moved(pos) if window.label() == "captions" => captions_moved(window.app_handle(), window, *pos),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -807,7 +1040,9 @@ pub fn run() {
             edit_segment,
             delete_segment,
             download_models,
-            dictation_key_from_keys
+            dictation_key_from_keys,
+            get_captions,
+            set_captions_collapsed
         ])
         .build(tauri::generate_context!())
         .expect("error while building wfaster");

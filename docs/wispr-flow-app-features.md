@@ -62,6 +62,7 @@ The **Ours** column says how wfaster covers each feature **offline**:
 | Rate this summary | Helpful / Not helpful | Later |
 | Bottom bar | **Resume** (continue recording into the same meeting) + "Ask anything, or type / for Skills" | MVP: Resume. Later: Ask |
 | Tasks | Action items stored as a per-meeting **Todos** list | MVP: homework checklist with done ticks |
+| (ours) Live captions | Flow has none: the transcript is only in the Transcript tab | **Done (0.1.4)**: caption bar on top of the screen while notes are taken, lines labelled You / Others, "…" and level meters while someone talks, folds into a click-to-open "Transcribing" chip, appears and goes away with the call |
 
 ## 5. Insights
 
@@ -124,8 +125,8 @@ footer shows version and "Up to date; check again?".
 ## Behaviours to match exactly (Notetaker)
 
 1. A call starts (Zoom/Teams/Meet/…): if auto-start is on, recording starts; otherwise a card asks "Start notes?".
-2. While recording: a pill/bar shows it's on; live transcript (if enabled) fills the Transcript tab; My thoughts notepad is available.
-3. Call ends: recording stops automatically; a hard stop at the maximum length, with a warning first.
+2. While recording: a pill/bar shows it's on; live transcript (if enabled) fills the Transcript tab; My thoughts notepad is available. Ours (0.1.4): the live caption bar is that "it's on" bar.
+3. Call ends: recording stops automatically; a hard stop at the maximum length, with a warning first. Ours (0.1.4): notes started by hand before a call follow the call once it is detected, so they stop when it ends.
 4. After stop: a refined transcript replaces the live one, then the summary is written; a toast says the summary is ready and My thoughts links to it.
 5. Summary format: overview paragraph → topic headings with bullets → (ours adds) **Key points**, **Homework / action items** checklist, decisions, open questions. Written in the meeting's language.
 6. Resume continues the same meeting; Previous/Next note moves through meetings.
