@@ -35,13 +35,11 @@ pub fn migrate(s: &mut Settings, stored: u32) -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Watch for apps that start using the microphone (Zoom, Teams, Meet in a browser, ...).
+    /// Watch for Google Meet, Microsoft Teams and Zoom calls. Everything else (other call apps, videos, lectures) is
+    /// started by hand.
     pub auto_detect: bool,
     /// Start taking notes without asking when a meeting is detected.
     pub auto_start: bool,
-    /// Also take notes when a video or lecture plays (a browser or video player playing sound for 30 s, except on
-    /// music sites); the notes stop 2 minutes after it goes quiet.
-    pub auto_videos: bool,
     /// Stop and write notes when the meeting app releases the microphone.
     pub auto_stop: bool,
     /// When a meeting ends, the local AI writes the summary, key points and homework by itself. Off: only the
@@ -100,6 +98,8 @@ pub struct Settings {
     pub paste_last_shortcut: bool,
     /// Mute the computer's sound while dictating (not while notes are being taken).
     pub mute_while_dictating: bool,
+    /// Email actions: the period read ("24h", "yesterday", "2d", "3d", "7d", "14d", "28d").
+    pub mail_period: String,
     /// See `migrate`.
     pub settings_version: u32,
 }
@@ -109,7 +109,6 @@ impl Default for Settings {
         Self {
             auto_detect: true,
             auto_start: true,
-            auto_videos: true,
             auto_stop: true,
             auto_summary: true,
             capture_system_audio: true,
@@ -137,6 +136,7 @@ impl Default for Settings {
             snippets: Vec::new(),
             paste_last_shortcut: true,
             mute_while_dictating: false,
+            mail_period: crate::mail::period::DEFAULT.into(),
             settings_version: SETTINGS_VERSION,
         }
     }
@@ -145,6 +145,14 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.1.6 stored "autoVideos" (notes for any video); it is gone, and settings that still have it must load.
+    #[test]
+    fn settings_saved_with_automatic_video_notes_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"autoVideos":true,"autoStop":false,"settingsVersion":3}"#).unwrap();
+        assert!(s.auto_detect && !s.auto_stop);
+        assert!(!serde_json::to_string(&s).unwrap().contains("autoVideos"));
+    }
 
     #[test]
     fn old_settings_move_dictation_to_the_4b_model_once() {

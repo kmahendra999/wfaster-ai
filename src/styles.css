@@ -97,6 +97,7 @@ button.link { border: none; background: none; padding: 0; color: var(--accent); 
   background: var(--accent); border-color: var(--accent); color: var(--accent-text);
 }
 .record-btn.is-recording { background: var(--rec-soft); border-color: var(--rec); color: var(--rec); }
+.video-btn { display: flex; align-items: center; justify-content: center; gap: 6px; height: 34px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-top: -2px; }
 .rec-time { font-variant-numeric: tabular-nums; font-weight: 500; opacity: 0.85; }
 .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); animation: blink 1.2s infinite; display: inline-block; }
 .rec-dot.small { width: 8px; height: 8px; }
@@ -421,6 +422,31 @@ html[data-window="captions"] #root { padding: 6px; }
 @media (prefers-reduced-motion: reduce) {
   .cc-dot, .cc-typing i { animation: none; }
 }
+
+/* ---------- email actions page (0.1.7) */
+.email { padding: 24px 32px 48px; display: flex; flex-direction: column; gap: 16px; max-width: 820px; height: 100%; }
+.email h1 { font-size: 22px; }
+.email .mail-section h2 { font-size: 15px; margin-bottom: 8px; display: flex; align-items: baseline; gap: 8px; }
+.email .count { font-size: 12px; font-weight: 500; color: var(--muted); }
+.mail-account { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.mail-account:first-of-type { border-top: none; }
+.mail-account .spacer { flex: 1; }
+.mail-address { font-weight: 600; overflow-wrap: anywhere; }
+.mail-badge { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 99px; background: var(--chip); }
+.mail-google { background: var(--rec-soft); color: var(--rec); }
+.mail-microsoft { background: var(--accent-soft); color: var(--accent); }
+.mail-connect { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.mail-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mail-progress { display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
+.mail-progress .bar { height: 6px; border-radius: 99px; background: var(--chip); overflow: hidden; max-width: 420px; }
+.mail-progress .bar i { display: block; height: 100%; background: var(--accent); transition: width 0.3s; }
+.mail-task { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mail-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.mail-open { padding: 2px 8px; font-size: 12px; }
+.mail-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.mail-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.mail-skipped { margin-top: 8px; }
+.mail-skipped li { padding: 6px 12px; color: var(--muted); }
 
 /* ---------- meeting page: who is talking right now */
 .listening .speaking-now { color: var(--text); font-weight: 600; }

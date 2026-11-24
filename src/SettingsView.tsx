@@ -179,10 +179,9 @@ export default function SettingsView({ status, onToast, onModels }: Props) {
 
       <section className="card">
         <h2>Notetaker</h2>
-        <Toggle k="autoDetect" label="Detect meetings automatically" hint="When a call app (Zoom, Teams, Slack, WhatsApp, ...) uses the microphone or plays call sound, or a call runs in your browser (Google Meet, Teams, Zoom or any other site that uses the microphone and plays sound)." />
-        <Toggle k="autoVideos" label="Take notes for videos and lectures" hint="When a video plays with sound for 30 seconds (YouTube, Coursera, ... in your browser, or VLC and other video players), notes and live captions start by themselves. They stop 2 minutes after it stops playing, so short pauses keep the same notes. Music sites are skipped." />
+        <Toggle k="autoDetect" label="Detect Google Meet, Teams and Zoom calls" hint="In the Teams or Zoom app, or in your browser while it uses the microphone. Nothing else starts notes by itself: for YouTube, other videos and other call apps, click Start notes or Video or lecture." />
         <Toggle k="autoStart" label="Start notes without asking" hint="On: notes and live captions start as soon as a call is detected. Off: a small card asks first. Tell people before you record them." />
-        <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the call ends (the app releases the microphone and stops playing call sound), then finishes the transcript." />
+        <Toggle k="autoStop" label="Stop when the call ends" hint="Stops 15 seconds after the call ends (the app releases the microphone and stops playing call sound), then finishes the transcript. Notes you start for a video stop 2 minutes after it goes quiet." />
         <Toggle k="autoSummary" label="Write the summary automatically" hint="On: when a meeting ends, the local AI writes the summary, key points, decisions and homework by itself. Off: only the transcript is kept; open the meeting and click Write summary when you want one." />
         <label className="row">
           <span>

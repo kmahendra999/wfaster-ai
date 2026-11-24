@@ -134,8 +134,13 @@ pub fn active_mic_apps() -> Vec<MicApp> {
 //  4. a call on any other website (or with another tab in front): the browser holds the microphone and plays sound
 //     at the same time, both for BROWSER_CALL_FOR. Sound or mic alone in a browser is a video, voice search or
 //     voice typing, not a call.
-// Videos and lectures (Settings > Take notes for videos and lectures) are found separately, see `videos`: a browser
-// or video player that keeps playing sound for MEDIA_FOR, except on music sites.
+// Notes START by themselves only for Google Meet, Microsoft Teams and Zoom (`auto_calls`), and in a browser only
+// while it uses the microphone: YouTube or an offline video never starts them. Every other call, video or lecture is
+// started by hand. The looser signals above only decide whether a call that is already being recorded goes on.
+// Videos (`videos`) are looked at only for notes the user started for a video: to name them and to stop them.
+
+/// The only calls notes start for by themselves.
+const AUTO_CALLS: &[&str] = &["Google Meet", "Microsoft Teams", "Zoom"];
 
 /// Desktop meeting apps whose sound output alone means a call is on.
 const OUTPUT_MEETING_APPS: &[(&str, &str)] = &[
@@ -170,7 +175,7 @@ const MEDIA_PLAYERS: &[(&str, &str)] = &[
     ("potplayermini64.exe", "PotPlayer"),
     ("potplayermini.exe", "PotPlayer"),
 ];
-/// How long a video must keep playing before notes start (an ad or a short clip doesn't count).
+/// How long a video must keep playing before notes started for a video follow it (a notification doesn't count).
 const MEDIA_FOR: Duration = Duration::from_secs(30);
 /// Notes for a video stop this long after its sound stops: pausing a lecture for a minute keeps the same notes.
 const MEDIA_STOP_AFTER: Duration = Duration::from_secs(120);
@@ -254,6 +259,10 @@ fn exe_of(mic_key: &str) -> String {
 /// The meeting site shown in a browser window title ("Meet – abc-defg-hij - Google Chrome" -> Google Meet).
 pub(crate) fn meeting_site(title: &str) -> Option<&'static str> {
     let t = title.to_lowercase();
+    // A page *about* a meeting app is not a meeting: "How to use Google Meet - YouTube", "zoom meeting - Google Search".
+    if [" - youtube", " - google search", " - search -"].iter().any(|p| t.contains(p)) || music_site(title) {
+        return None;
+    }
     if t.starts_with("meet - ") || t.starts_with("meet – ") || t.contains("google meet") {
         Some("Google Meet")
     } else if t.contains("zoom meeting") || t.contains("zoom workplace") || t.contains("zoom webinar") {
@@ -299,14 +308,6 @@ pub(crate) struct Snapshot {
     pub titles: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(crate) enum Kind {
-    #[default]
-    Call,
-    /// A video or lecture playing in a browser or video player.
-    Video,
-}
-
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Candidate {
     /// Stable per source, so one call is only prompted / started once.
@@ -314,7 +315,6 @@ pub(crate) struct Candidate {
     pub name: String,
     /// The browser running the call, for calls in a browser tab (for videos: the browser or player playing it).
     pub browser: Option<String>,
-    pub kind: Kind,
     /// For videos: the video's title, used as the title of the notes.
     pub title: Option<String>,
 }
@@ -352,6 +352,17 @@ pub(crate) fn meetings(s: &Snapshot) -> Vec<Candidate> {
     out
 }
 
+/// Calls that are certainly going on: a browser call counts only while the browser uses the microphone. (A meeting
+/// tab plus sound can be a Teams chat in one window and YouTube in another.)
+pub(crate) fn certain_calls(s: &Snapshot) -> Vec<Candidate> {
+    meetings(s).into_iter().filter(|c| c.browser.as_ref().is_none_or(|b| s.mic_exes.contains(b))).collect()
+}
+
+/// The calls notes start for by themselves: Google Meet, Microsoft Teams and Zoom, nothing else.
+pub(crate) fn auto_calls(s: &Snapshot) -> Vec<Candidate> {
+    certain_calls(s).into_iter().filter(|c| AUTO_CALLS.contains(&c.name.as_str())).collect()
+}
+
 /// Videos and lectures playing right now: a browser or video player that has kept playing sound for MEDIA_FOR,
 /// named after the site ("YouTube") or player and titled after the video. Music sites are skipped.
 pub(crate) fn videos(s: &Snapshot) -> Vec<Candidate> {
@@ -378,24 +389,25 @@ pub(crate) fn videos(s: &Snapshot) -> Vec<Candidate> {
             key: format!("video:{exe}"),
             name,
             browser: Some(exe.clone()),
-            kind: Kind::Video,
             title: Some(title).filter(|t| !t.is_empty()),
         });
     }
     out
 }
 
-/// Calls first, then (if turned on) videos; a browser in a call is not also a video.
-pub(crate) fn detect(s: &Snapshot, with_videos: bool) -> Vec<Candidate> {
-    let mut out = meetings(s);
-    if with_videos {
-        for v in videos(s) {
-            if !out.iter().any(|c| c.browser == v.browser || c.name == v.name) {
-                out.push(v);
-            }
-        }
+/// The video playing right now (name of the site or player, and the video's title if its window shows one), for
+/// notes the user starts for a video.
+pub(crate) fn current_video() -> Option<(String, Option<String>)> {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    out
+    let procs = processes();
+    let snap = Snapshot {
+        long_playing: playing_pids().into_iter().filter_map(|pid| app_exe(pid, &procs)).collect(),
+        titles: window_titles(&procs),
+        ..Default::default()
+    };
+    videos(&snap).into_iter().next().map(|v| (v.name, v.title))
 }
 
 /// Is the video being recorded still playing? Its notes stop MEDIA_STOP_AFTER after it goes quiet.
@@ -573,9 +585,8 @@ pub fn spawn(app: AppHandle) {
             let mut playing_since: std::collections::HashMap<String, Instant> = Default::default();
             let mut mic_since: std::collections::HashMap<String, Instant> = Default::default();
             // The browser running the call being recorded, if it is a browser call (or the browser / player playing
-            // the video), and whether it is a call or a video.
+            // the video, for notes started for a video).
             let mut recording_browser: Option<String> = None;
-            let mut recording_kind = Kind::Call;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let state = app.state::<AppState>();
@@ -615,30 +626,24 @@ pub fn spawn(app: AppHandle) {
                     sounding: now_playing,
                     titles,
                 };
-                let calls = detect(&snap, settings.auto_videos);
+                let calls = meetings(&snap);
                 suppressed.update(&calls, Instant::now());
 
-                let recording = state.session.lock().unwrap().as_ref().map(|s| s.source_app.clone());
+                let recording = state.session.lock().unwrap().as_ref().map(|s| (s.source_app.clone(), s.mic));
                 match recording {
                     None => {
                         gone_since = None;
                         recording_browser = None;
-                        recording_kind = Kind::Call;
                         seen_in_call = false;
                         if !settings.auto_detect {
                             continue;
                         }
-                        let Some(c) = calls.iter().find(|c| !suppressed.contains(c)) else { continue };
+                        let Some(c) = auto_calls(&snap).into_iter().find(|c| !suppressed.contains(c)) else { continue };
                         suppressed.insert(&c.name, c.browser.as_deref());
                         if settings.auto_start {
-                            let started = match c.kind {
-                                Kind::Call => crate::start_recording(&app, Some(c.name.clone())),
-                                Kind::Video => crate::start_video_notes(&app, &c.name, c.title.clone()),
-                            };
-                            match started {
+                            match crate::start_recording(&app, Some(c.name.clone())) {
                                 Ok(id) => {
                                     recording_browser = c.browser.clone();
-                                    recording_kind = c.kind;
                                     // The caption bar (if on) already says notes are being taken, with a Stop button.
                                     if !settings.live_captions {
                                         crate::show_prompt(&app, json!({ "kind": "started", "app": c.name, "meetingId": id }))
@@ -647,39 +652,56 @@ pub fn spawn(app: AppHandle) {
                                 Err(e) => crate::show_prompt(&app, json!({ "kind": "error", "message": format!("{e:#}") })),
                             }
                         } else {
-                            crate::show_prompt(&app, json!({ "kind": "detected", "app": c.name, "video": c.kind == Kind::Video }));
+                            crate::show_prompt(&app, json!({ "kind": "detected", "app": c.name }));
                         }
                     }
-                    Some(Some(source)) => {
+                    // Notes the user started for a video (computer sound only): they stop some time after it goes quiet.
+                    Some((source, false)) => {
                         if recording_browser.is_none() {
-                            // Notes started from the card or by Resume: learn which browser runs the call.
-                            if let Some(c) = calls.iter().find(|c| c.name == source) {
-                                recording_browser = c.browser.clone();
-                                recording_kind = c.kind;
-                            }
+                            let playing = videos(&snap);
+                            recording_browser = playing
+                                .iter()
+                                .find(|v| Some(&v.name) == source.as_ref())
+                                .or(playing.first().filter(|_| source.is_none()))
+                                .and_then(|v| v.browser.clone());
                         }
-                        // Stopping by hand during the call must not restart it.
-                        suppressed.insert(&source, recording_browser.as_deref());
-                        let going = still_in_call(&source, recording_browser.as_deref(), &snap)
-                            || (recording_kind == Kind::Video && still_playing(recording_browser.as_deref(), &snap));
-                        let stop_after = if recording_kind == Kind::Video { MEDIA_STOP_AFTER } else { AUTO_STOP_AFTER };
-                        if going {
+                        if still_playing(recording_browser.as_deref(), &snap) {
                             seen_in_call = true;
                             gone_since = None;
                         } else if settings.auto_stop
                             && seen_in_call
-                            && gone_since.get_or_insert_with(Instant::now).elapsed() >= stop_after
+                            && gone_since.get_or_insert_with(Instant::now).elapsed() >= MEDIA_STOP_AFTER
                         {
                             gone_since = None;
                             crate::stop_recording(&app);
                         }
                     }
-                    Some(None) => {
+                    Some((Some(source), true)) => {
+                        if recording_browser.is_none() {
+                            // Notes started from the card or by Resume: learn which browser runs the call.
+                            if let Some(c) = calls.iter().find(|c| c.name == source) {
+                                recording_browser = c.browser.clone();
+                            }
+                        }
+                        // Stopping by hand during the call must not restart it.
+                        suppressed.insert(&source, recording_browser.as_deref());
+                        if still_in_call(&source, recording_browser.as_deref(), &snap) {
+                            seen_in_call = true;
+                            gone_since = None;
+                        } else if settings.auto_stop
+                            && seen_in_call
+                            && gone_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_STOP_AFTER
+                        {
+                            gone_since = None;
+                            crate::stop_recording(&app);
+                        }
+                    }
+                    Some((None, true)) => {
                         // Notes started by hand before or during a call: follow the call once it is seen, so the
-                        // notes also stop by themselves when it ends.
-                        // (A video playing meanwhile is not adopted: notes started by hand stay until stopped by hand.)
+                        // notes also stop by themselves when it ends. (A video playing meanwhile, even next to an
+                        // open meeting tab, is not a call: those notes stay until stopped by hand.)
                         if settings.auto_detect {
-                            if let Some(c) = calls.iter().find(|c| c.kind == Kind::Call) {
+                            if let Some(c) = certain_calls(&snap).first() {
                                 if crate::adopt_call(&app, &c.name) {
                                     suppressed.insert(&c.name, c.browser.as_deref());
                                     recording_browser = c.browser.clone();
@@ -698,8 +720,8 @@ pub fn spawn(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify, clean_title, detect, meeting_site, meetings, still_in_call, still_playing, Kind, MicApp, Snapshot, Suppressed,
-        MEDIA_STOP_AFTER, SUPPRESS_FOR,
+        auto_calls, certain_calls, classify, clean_title, meeting_site, meetings, still_in_call, still_playing, videos, MicApp,
+        Snapshot, Suppressed, MEDIA_STOP_AFTER, SUPPRESS_FOR,
     };
     use std::time::{Duration, Instant};
 
@@ -798,45 +820,108 @@ mod tests {
         }
     }
 
+    fn names(c: &[super::Candidate]) -> Vec<&str> {
+        c.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    const CHROME: &str = r"C:#Program Files#Google#Chrome#Application#chrome.exe";
+
+    /// The user's rule: notes start by themselves only for Google Meet, Teams and Zoom.
     #[test]
-    fn a_lecture_playing_in_the_browser_is_found_and_named_after_the_video() {
-        let s = playing_video("chrome.exe", &["(2) Lecture 4: Neural Networks - YouTube - Google Chrome"]);
-        let v = detect(&s, true);
-        assert_eq!(v.len(), 1);
-        assert_eq!((v[0].name.as_str(), v[0].kind), ("YouTube", Kind::Video));
-        assert_eq!(v[0].title.as_deref(), Some("Lecture 4: Neural Networks"));
-        assert_eq!(v[0].browser.as_deref(), Some("chrome.exe"));
-        // Turned off in Settings: nothing.
-        assert!(detect(&s, false).is_empty());
-        // Any other site: named after the browser.
-        let v = detect(&playing_video("msedge.exe", &["Intro to Rust - Profile 1 - Microsoft\u{200b} Edge"]), true);
-        assert_eq!((v[0].name.as_str(), v[0].title.as_deref()), ("Microsoft Edge", Some("Intro to Rust")));
-        // A video player.
-        let v = detect(&playing_video("vlc.exe", &["week3-lecture.mp4 - VLC media player"]), true);
-        assert_eq!((v[0].name.as_str(), v[0].title.as_deref()), ("VLC", Some("week3-lecture.mp4")));
+    fn only_meet_teams_and_zoom_start_notes() {
+        // Zoom and Teams apps: microphone, or (muted) the call's sound.
+        assert_eq!(names(&auto_calls(&snap(&[r"C:#Zoom#bin#Zoom.exe"], &[], &[]))), vec!["Zoom"]);
+        assert_eq!(names(&auto_calls(&snap(&[], &["zoom.exe"], &[]))), vec!["Zoom"]);
+        assert_eq!(names(&auto_calls(&snap(&["MSTeams_8wekyb3d8bbwe"], &[], &[]))), vec!["Microsoft Teams"]);
+        assert_eq!(names(&auto_calls(&snap(&[], &["ms-teams.exe"], &[]))), vec!["Microsoft Teams"]);
+        // In a browser: the meeting tab and the microphone.
+        for site in ["Google Meet", "Microsoft Teams", "Zoom"] {
+            assert_eq!(names(&auto_calls(&snap(&[CHROME], &["chrome.exe"], &[("chrome.exe", site)]))), vec![site]);
+        }
+        // Other call apps and sites are started by hand.
+        for app in [r"C:#Slack#slack.exe", r"C:#Discord#Discord.exe", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm", r"C:#Webex#webex.exe"] {
+            assert!(auto_calls(&snap(&[app], &[], &[])).is_empty(), "{app}");
+        }
+        assert!(auto_calls(&snap(&[], &["webex.exe"], &[])).is_empty());
+        assert!(auto_calls(&snap(&[CHROME], &["chrome.exe"], &[("chrome.exe", "Webex")])).is_empty());
+        assert!(auto_calls(&snap_long(&[CHROME], &["chrome.exe"], &[])).is_empty(), "a call on any other website");
     }
 
     #[test]
-    fn music_short_clips_and_other_apps_do_not_start_video_notes() {
-        assert!(detect(&playing_video("chrome.exe", &["Kesariya - YouTube Music - Google Chrome"]), true).is_empty());
-        assert!(detect(&playing_video("msedge.exe", &["Spotify - Web Player: Music for everyone - Microsoft Edge"]), true).is_empty());
-        assert!(detect(&playing_video("spotify.exe", &[]), true).is_empty(), "the Spotify app is music");
-        assert!(detect(&playing_video("game.exe", &[]), true).is_empty());
-        // A clip shorter than MEDIA_FOR (or an ad): playing, but not for long enough.
-        let mut s = playing_video("chrome.exe", &["Short clip - YouTube - Google Chrome"]);
-        s.long_playing.clear();
-        assert!(detect(&s, true).is_empty());
+    fn videos_never_start_notes() {
+        for (exe, title) in [
+            ("chrome.exe", "Lecture 4: Neural Networks - YouTube - Google Chrome"),
+            ("msedge.exe", "Intro to Rust - Profile 1 - Microsoft\u{200b} Edge"),
+            ("vlc.exe", "week3-lecture.mp4 - VLC media player"),
+            ("video.ui.exe", "Movies & TV"),
+        ] {
+            let s = playing_video(exe, &[title]);
+            assert!(auto_calls(&s).is_empty() && certain_calls(&s).is_empty(), "{title}");
+        }
+        // YouTube playing while a Teams chat or a Meet page is open in another window: no microphone, not a call,
+        // and notes started by hand for the video do not turn into "Microsoft Teams" notes.
+        for site in ["Google Meet", "Microsoft Teams", "Zoom"] {
+            let s = snap(&[], &["chrome.exe"], &[("chrome.exe", site)]);
+            assert!(auto_calls(&s).is_empty() && certain_calls(&s).is_empty(), "{site}");
+        }
+        // Videos and searches about the meeting apps.
+        for title in [
+            "How to use Google Meet - YouTube - Google Chrome",
+            "Meet - the team - YouTube - Google Chrome",
+            "Microsoft Teams tutorial - YouTube and 2 more pages - Personal - Microsoft Edge",
+            "zoom meeting - Google Search - Google Chrome",
+            "google meet - Search - Microsoft Edge",
+        ] {
+            assert_eq!(meeting_site(title), None, "{title}");
+        }
     }
 
     #[test]
-    fn a_call_in_the_browser_is_a_call_not_a_video() {
-        let chrome = r"C:#Program Files#Google#Chrome#Application#chrome.exe";
-        let mut s = playing_video("chrome.exe", &["Meet - abc-defg-hij - Google Chrome"]);
-        s.mic = vec![mic(chrome)];
-        s.mic_exes = [super::exe_of(chrome)].into();
-        s.tabs = vec![("chrome.exe".into(), "Google Meet")];
-        let found = detect(&s, true);
-        assert_eq!(found.iter().map(|c| (c.name.as_str(), c.kind)).collect::<Vec<_>>(), vec![("Google Meet", Kind::Call)]);
+    fn a_call_already_being_recorded_goes_on_while_muted() {
+        // Muted and Chrome let go of the microphone: not enough to start notes, but the recording is not cut off.
+        let s = snap(&[], &["chrome.exe"], &[("chrome.exe", "Google Meet")]);
+        assert!(auto_calls(&s).is_empty());
+        assert!(still_in_call("Google Meet", Some("chrome.exe"), &s));
+    }
+
+    #[test]
+    fn notes_started_for_a_video_are_named_after_it() {
+        let name = |exe: &str, title: &str| videos(&playing_video(exe, &[title])).first().map(|v| (v.name.clone(), v.title.clone().unwrap_or_default()));
+        let is = |n: &str, t: &str| Some((n.to_string(), t.to_string()));
+        assert_eq!(name("chrome.exe", "(2) Lecture 4: Neural Networks - YouTube - Google Chrome"), is("YouTube", "Lecture 4: Neural Networks"));
+        assert_eq!(name("msedge.exe", "Intro to Rust - Profile 1 - Microsoft\u{200b} Edge"), is("Microsoft Edge", "Intro to Rust"));
+        assert_eq!(name("vlc.exe", "week3-lecture.mp4 - VLC media player"), is("VLC", "week3-lecture.mp4"));
+        assert_eq!(name("chrome.exe", "Kesariya - YouTube Music - Google Chrome"), None, "music");
+        assert_eq!(name("game.exe", "Some game"), None);
+    }
+
+    /// Prints what the detector sees on this PC right now (read-only): cargo test live_snapshot -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_snapshot() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let procs = super::processes();
+        let mic = super::active_mic_apps();
+        let sounding: std::collections::HashSet<String> =
+            super::playing_pids().into_iter().filter_map(|p| super::app_exe(p, &procs)).collect();
+        let titles = super::window_titles(&procs);
+        let s = Snapshot {
+            mic_exes: mic.iter().map(|a| super::exe_of(&a.id)).collect(),
+            mic,
+            playing: sounding.clone(),
+            long_playing: sounding.clone(),
+            tabs: super::meeting_tabs(&titles),
+            sounding,
+            titles,
+            ..Default::default()
+        };
+        println!("mic: {:?}", s.mic_exes);
+        println!("sound: {:?}", s.sounding);
+        println!("meeting tabs: {:?}", s.tabs);
+        println!("videos playing: {}", videos(&s).len());
+        println!("would start notes for: {:?}", names(&auto_calls(&s)));
     }
 
     #[test]

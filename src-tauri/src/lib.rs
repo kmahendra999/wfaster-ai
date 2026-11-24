@@ -4,6 +4,7 @@ mod db;
 mod detector;
 mod dictation;
 mod engines;
+mod mail;
 mod models;
 mod paths;
 mod recorder;
@@ -60,9 +61,15 @@ pub fn start_recording(app: &AppHandle, source_app: Option<String>) -> anyhow::R
     begin_recording(app, source_app, None, None, false)
 }
 
-/// Notes for a video or lecture ("YouTube"), titled after the video when its title is known.
-pub(crate) fn start_video_notes(app: &AppHandle, source: &str, title: Option<String>) -> anyhow::Result<i64> {
-    let id = begin_recording(app, Some(source.to_string()), None, Some(title.clone().unwrap_or_else(|| format!("{source} video"))), true)?;
+/// Notes the user starts for a video or lecture: computer sound only, titled after the video that is playing (if one
+/// is). Videos never start notes by themselves.
+fn start_video_notes(app: &AppHandle) -> anyhow::Result<i64> {
+    let (source, title) = match detector::current_video() {
+        Some((source, title)) => (Some(source), title),
+        None => (None, None),
+    };
+    let default_title = source.as_ref().map(|s| format!("{s} video")).unwrap_or_else(|| "Video notes".into());
+    let id = begin_recording(app, source, None, Some(title.clone().unwrap_or(default_title)), true)?;
     // The video's own title is kept (the summary would otherwise rename the notes). Not if notes were already
     // being taken: begin_recording then returns that meeting.
     if let Some(t) = title {
@@ -297,7 +304,7 @@ fn status_changed(app: &AppHandle) {
 
 // ---------------------------------------------------------------- windows
 
-fn show_main(app: &AppHandle) {
+pub(crate) fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -671,6 +678,14 @@ async fn start_notes(app: AppHandle, app_name: Option<String>) -> CmdResult<i64>
 }
 
 #[tauri::command]
+async fn start_video(app: AppHandle) -> CmdResult<i64> {
+    tauri::async_runtime::spawn_blocking(move || start_video_notes(&app))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn stop_notes(app: AppHandle) -> CmdResult<()> {
     tauri::async_runtime::spawn_blocking(move || stop_recording(&app)).await.map_err(err)
 }
@@ -791,6 +806,75 @@ fn save_settings(app: AppHandle, state: tauri::State<AppState>, settings: Settin
     let _ = app.emit("status-changed", ());
     dictation::warm_up(&app);
     Ok(())
+}
+
+// ---------------------------------------------------------------- email actions
+
+/// Which providers this build can sign in to.
+#[tauri::command]
+fn mail_setup() -> Value {
+    mail::setup()
+}
+
+#[tauri::command]
+fn mail_accounts(state: tauri::State<AppState>) -> CmdResult<Vec<db::MailAccount>> {
+    state.db.mail_accounts().map_err(err)
+}
+
+/// Opens Google's or Microsoft's sign-in in the default browser; resolves once the user allowed access.
+#[tauri::command]
+async fn mail_connect(app: AppHandle, provider: String) -> CmdResult<db::MailAccount> {
+    let provider = mail::Provider::parse(&provider).ok_or("Unknown mail provider")?;
+    mail::connect(&app, provider).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn mail_cancel_sign_in() {
+    mail::cancel_sign_in();
+}
+
+#[tauri::command]
+fn mail_disconnect(app: AppHandle, id: i64) -> CmdResult<()> {
+    mail::disconnect(&app, id).map_err(|e| format!("{e:#}"))
+}
+
+/// Starts reading the inbox for the period ("mail-progress" events); the period is remembered.
+#[tauri::command]
+fn mail_read(app: AppHandle, state: tauri::State<AppState>, period: String) -> CmdResult<()> {
+    mail::start_reading(app.clone(), period.clone()).map_err(|e| format!("{e:#}"))?;
+    let mut s = state.settings.write().unwrap();
+    if s.mail_period != period {
+        s.mail_period = period;
+        let _ = state.db.set_kv("settings", &serde_json::to_string(&*s).map_err(err)?);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn mail_stop() {
+    mail::stop_reading();
+}
+
+#[tauri::command]
+fn mail_progress() -> mail::Progress {
+    mail::progress()
+}
+
+/// The sorted mail of the period, newest first.
+#[tauri::command]
+fn mail_items(state: tauri::State<AppState>, period: String) -> CmdResult<Vec<db::MailItem>> {
+    let (since, until) = mail::period::range(&period, chrono::Local::now()).ok_or("Unknown period")?;
+    state.db.mail_items(since, until).map_err(err)
+}
+
+#[tauri::command]
+fn mail_action_done(state: tauri::State<AppState>, account_id: i64, msg_id: String, index: usize, done: bool) -> CmdResult<()> {
+    state.db.set_mail_action_done(account_id, &msg_id, index, done).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn mail_open(link: String) -> CmdResult<()> {
+    mail::open_link(&link).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1041,6 +1125,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             start_notes,
+            start_video,
             stop_notes,
             list_meetings,
             get_meeting,
@@ -1067,7 +1152,18 @@ pub fn run() {
             download_models,
             dictation_key_from_keys,
             get_captions,
-            set_captions_collapsed
+            set_captions_collapsed,
+            mail_setup,
+            mail_accounts,
+            mail_connect,
+            mail_cancel_sign_in,
+            mail_disconnect,
+            mail_read,
+            mail_stop,
+            mail_progress,
+            mail_items,
+            mail_action_done,
+            mail_open
         ])
         .build(tauri::generate_context!())
         .expect("error while building wfaster");

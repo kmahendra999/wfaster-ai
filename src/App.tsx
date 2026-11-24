@@ -3,10 +3,11 @@ import { api, dayLabel, fmtClock, fmtDuration, hotkeyLabel, on, STATUS_TEXT, tim
 import MeetingView from "./MeetingView";
 import SettingsView from "./SettingsView";
 import DictationView from "./DictationView";
+import EmailView from "./EmailView";
 import ModelDownload from "./ModelDownload";
 import { checkForUpdates } from "./updates";
 
-type View = { kind: "meeting"; id: number } | { kind: "settings" } | { kind: "dictation" } | { kind: "home" };
+type View = { kind: "meeting"; id: number } | { kind: "settings" } | { kind: "dictation" } | { kind: "email" } | { kind: "home" };
 
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -19,6 +20,8 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<number[] | null>(null);
+  /** Email actions is shown only when this build can sign in to a mail provider (src-tauri/src/mail/clients.rs). */
+  const [mailReady, setMailReady] = useState(false);
 
   // Search titles, notes, "My thoughts" and transcripts (local SQLite).
   useEffect(() => {
@@ -48,6 +51,7 @@ export default function App() {
   useEffect(() => {
     refresh();
     api.models().then(setModels);
+    api.mailSetup().then((m) => setMailReady(m.google || m.microsoft)).catch(() => {});
     api.settings().then((s) => {
       if (s.autoCheckUpdates) checkForUpdates(true).then((msg) => msg && setToast(msg));
     });
@@ -93,6 +97,20 @@ export default function App() {
     }
   };
 
+  /** Videos never start notes by themselves; this is the way to take notes for one. */
+  const startVideo = async () => {
+    setBusy(true);
+    try {
+      const id = await api.startVideo();
+      setView({ kind: "meeting", id });
+      await refresh();
+    } catch (e) {
+      setToast(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const groups = useMemo(() => {
     const out: { label: string; items: Meeting[] }[] = [];
     for (const m of hits ? meetings.filter((x) => hits.includes(x.id)) : meetings) {
@@ -123,7 +141,7 @@ export default function App() {
                 ? "Taking notes now."
                 : settings?.autoDetect === false
                   ? "Automatic notes are off (Settings › Notetaker). Click Start notes to take notes."
-                  : `Notes start by themselves when a call${settings?.autoVideos === false ? "" : " or a video"} starts.`) +
+                  : "Google Meet, Teams and Zoom calls are detected. Everything else is started by hand.") +
               " Everything runs on this PC; nothing is sent to the internet."
             }
           >
@@ -145,6 +163,17 @@ export default function App() {
             </>
           )}
         </button>
+        {!recording && (
+          <button
+            className="video-btn"
+            onClick={startVideo}
+            disabled={busy}
+            title="Takes notes for a YouTube or offline video that you play. Records the computer's sound only, not your microphone."
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden><rect x="3" y="5" width="18" height="14" rx="3" stroke="currentColor" strokeWidth="2" fill="none" /><path d="M10 9.2v5.6l4.8-2.8z" fill="currentColor" /></svg>
+            Video or lecture
+          </button>
+        )}
 
         <div className="detect-line">
           {recording ? (
@@ -159,9 +188,7 @@ export default function App() {
           ) : settings?.autoDetect === false ? (
             <span className="muted">Automatic notes are off</span>
           ) : (
-            <span className="muted">
-              Watching for calls{settings?.autoVideos === false ? " (Zoom, Teams, Meet, …)" : " and videos (Zoom, Teams, Meet, YouTube, …)"}
-            </span>
+            <span className="muted">Watching for Google Meet, Teams and Zoom calls</span>
           )}
         </div>
         {status?.warnings.map((w) => (
@@ -203,6 +230,12 @@ export default function App() {
           ))}
         </nav>
 
+        {mailReady && (
+          <button className={`nav-btn ${view.kind === "email" ? "active" : ""}`} onClick={() => setView({ kind: "email" })}>
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" strokeWidth="2" fill="none" /><path d="M4 7l8 6 8-6" stroke="currentColor" strokeWidth="2" fill="none" strokeLinejoin="round" /></svg>
+            Email actions
+          </button>
+        )}
         <button className={`nav-btn ${view.kind === "dictation" ? "active" : ""}`} onClick={() => setView({ kind: "dictation" })}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden><rect x="3" y="6" width="18" height="12" rx="2" stroke="currentColor" strokeWidth="2" fill="none" /><path d="M7 10h1M11 10h1M15 10h2M7 14h10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
           Dictation
@@ -229,11 +262,12 @@ export default function App() {
         )}
         {view.kind === "settings" && <SettingsView status={status} onToast={setToast} onModels={setModels} />}
         {view.kind === "dictation" && <DictationView onToast={setToast} onSettings={() => setView({ kind: "settings" })} />}
+        {view.kind === "email" && <EmailView onToast={setToast} />}
         {view.kind === "home" && (
           <div className="empty">
             <h1>Meeting notes that stay on your PC</h1>
             <p>
-              Join a call in Zoom, Teams, Google Meet, Slack or WhatsApp and wfaster {settings?.autoStart === false ? "offers to take notes" : "takes notes automatically"}.
+              Join a call in Google Meet, Teams or Zoom and wfaster {settings?.autoStart === false ? "offers to take notes" : "takes notes automatically"}.
               You get a live transcript, then a summary, the key points and the homework everyone was given.
             </p>
             {missingModels.length > 0 ? (
@@ -246,13 +280,16 @@ export default function App() {
               <button className="primary" onClick={toggle} disabled={busy || !!recording}>Start notes now</button>
             )}
             <ul className="how">
-              <li><b>Detects meetings</b> by the microphone and the call's sound: Zoom, Teams, Google Meet or a call on any other website. Notes start and stop with the call.</li>
-              <li><b>Videos and lectures too</b>: when a video plays for 30 seconds (YouTube, Coursera, VLC, …), notes and captions start by themselves. Music is skipped.</li>
+              <li><b>Detects meetings</b> in Google Meet, Teams and Zoom. Notes start and stop with the call; nothing else starts them.</li>
+              <li><b>Videos and lectures when you ask</b>: play a YouTube or offline video and click <b>Video or lecture</b>. For any other call, click <b>Start notes</b>.</li>
               <li><b>Records both sides</b>: your mic as “You”, the computer audio as “Others”. No bot joins the call.</li>
               <li><b>Live captions</b>: while notes are taken, a caption bar on top of your screen shows what is said, line by line, and stops when the call ends.</li>
               <li><b>Writes notes</b> with a local AI model when the call ends (or when you ask, if you turn that off): summary, key points, decisions, homework and open questions.</li>
               <li><b>Dictation everywhere.</b> Hold <kbd>{settings ? hotkeyLabel(settings) : "your dictation key"}</kbd>, speak, let go: clean, grammar-fixed text is typed into any app.</li>
-              <li><b>Unlimited and offline.</b> No account, no word limits, nothing leaves this computer.</li>
+              {mailReady && (
+                <li><b>Email actions.</b> Connect Gmail or Outlook/Hotmail (read-only) and wfaster lists what you need to do from the last day, week or month of mail.</li>
+              )}
+              <li><b>Unlimited and offline.</b> {mailReady ? "No word limits; the AI runs on this computer." : "No account, no word limits, nothing leaves this computer."}</li>
             </ul>
           </div>
         )}

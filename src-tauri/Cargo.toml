@@ -1,6 +1,6 @@
 [package]
 name = "wfaster-ai"
-version = "0.1.6"
+version = "0.1.7"
 description = "Offline meeting notetaker and dictation for Windows"
 authors = ["wfaster"]
 edition = "2024"
@@ -29,6 +29,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_Diagnostics_ToolHelp",
+  # Email: the saved sign-in is encrypted for this Windows user (DPAPI); random values for the sign-in (PKCE).
+  "Win32_Security_Cryptography",
 ] }
 arboard = "3"
 # Meeting detection by audio output (which apps are playing sound): WASAPI audio sessions. Same version as cpal's.
@@ -46,14 +48,18 @@ anyhow = "1"
 cpal = "0.18"
 hound = "3"
 rusqlite = { version = "0.42", features = ["bundled"] }
-# HTTP client for 127.0.0.1 calls to the local engines. The only internet access in the app is the updater,
-# and it runs only when the user clicks "Check for updates" (or turns on the startup check).
+# HTTP client for 127.0.0.1 calls to the local engines. Internet access happens only when the user asks for it:
+# the updater ("Check for updates", or the startup check if turned on) and Email actions (connecting an account
+# and "Read my email" talk to Google's / Microsoft's mail servers only).
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart"] }
 # The updater enables reqwest's rustls without a crypto provider; we install the same one (ring) at startup.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
 winreg = "0.56"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Email sign-in: PKCE code challenge (SHA-256) and building/reading the sign-in URLs. Both already come with Tauri.
+sha2 = "0.10"
+url = "2"
 
 [profile.release]
 codegen-units = 1

@@ -68,7 +68,61 @@ CREATE TABLE IF NOT EXISTS dictations (
   audio_ms INTEGER NOT NULL,
   took_ms INTEGER NOT NULL
 );
+-- Email actions: connected mailboxes. `secret` is the lasting sign-in, encrypted with Windows DPAPI.
+CREATE TABLE IF NOT EXISTS mail_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  email TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  secret BLOB NOT NULL,
+  added_at INTEGER NOT NULL,
+  needs_sign_in INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (provider, email)
+);
+-- Mail the AI has sorted: who, subject, link and the AI's summary and actions (never the mail text).
+CREATE TABLE IF NOT EXISTS mail_items (
+  account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  msg_id TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  from_name TEXT NOT NULL,
+  from_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  link TEXT NOT NULL,
+  unread INTEGER NOT NULL,
+  analysis_json TEXT NOT NULL,
+  PRIMARY KEY (account_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mail_items_time ON mail_items(received_at);
 "#;
+
+/// A connected mailbox (without its saved sign-in).
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAccount {
+    pub id: i64,
+    /// "google" | "microsoft"
+    pub provider: String,
+    pub email: String,
+    pub name: String,
+    pub added_at: i64,
+    /// The provider ended wfaster's access: the user has to connect again.
+    pub needs_sign_in: bool,
+}
+
+/// One sorted mail. `analysis`: { kind, summary, actions: [{ task, due, done }], by }.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MailItem {
+    pub account_id: i64,
+    pub msg_id: String,
+    pub received_at: i64,
+    pub from_name: String,
+    pub from_email: String,
+    pub subject: String,
+    pub link: String,
+    pub unread: bool,
+    pub analysis: serde_json::Value,
+}
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -368,6 +422,148 @@ impl Db {
         )?;
         Ok(())
     }
+
+    // ------------------------------------------------------------ email actions
+
+    /// Adds the mailbox, or saves the new sign-in of one connected before. Returns its id.
+    pub fn upsert_mail_account(&self, provider: &str, email: &str, name: &str, secret: &[u8]) -> Result<i64> {
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO mail_accounts (provider, email, name, secret, added_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(provider, email) DO UPDATE SET name = excluded.name, secret = excluded.secret, needs_sign_in = 0",
+            params![provider, email, name, secret, chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(c.query_row("SELECT id FROM mail_accounts WHERE provider = ?1 AND email = ?2", params![provider, email], |r| r.get(0))?)
+    }
+
+    pub fn mail_accounts(&self) -> Result<Vec<MailAccount>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, provider, email, name, added_at, needs_sign_in FROM mail_accounts ORDER BY added_at")?;
+        let rows = st.query_map([], |r| {
+            Ok(MailAccount {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                email: r.get(2)?,
+                name: r.get(3)?,
+                added_at: r.get(4)?,
+                needs_sign_in: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mail_account_secret(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn().query_row("SELECT secret FROM mail_accounts WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_mail_account_secret(&self, id: i64, secret: &[u8]) -> Result<()> {
+        self.conn().execute("UPDATE mail_accounts SET secret = ?2 WHERE id = ?1", params![id, secret])?;
+        Ok(())
+    }
+
+    pub fn set_mail_needs_sign_in(&self, id: i64, value: bool) -> Result<()> {
+        self.conn().execute("UPDATE mail_accounts SET needs_sign_in = ?2 WHERE id = ?1", params![id, value as i64])?;
+        Ok(())
+    }
+
+    /// Forgets the mailbox and everything sorted from it.
+    pub fn delete_mail_account(&self, id: i64) -> Result<()> {
+        let c = self.conn();
+        c.execute("DELETE FROM mail_items WHERE account_id = ?1", params![id])?;
+        c.execute("DELETE FROM mail_accounts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Ids of the mails of this account that are already sorted.
+    pub fn mail_item_ids(&self, account_id: i64) -> Result<std::collections::HashSet<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT msg_id FROM mail_items WHERE account_id = ?1")?;
+        let ids = st.query_map(params![account_id], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn put_mail_item(&self, item: &MailItem) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO mail_items (account_id, msg_id, received_at, from_name, from_email, subject, link, unread, analysis_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(account_id, msg_id) DO UPDATE SET \
+             received_at = excluded.received_at, from_name = excluded.from_name, from_email = excluded.from_email, \
+             subject = excluded.subject, link = excluded.link, unread = excluded.unread, analysis_json = excluded.analysis_json",
+            params![
+                item.account_id,
+                item.msg_id,
+                item.received_at,
+                item.from_name,
+                item.from_email,
+                item.subject,
+                item.link,
+                item.unread as i64,
+                item.analysis.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Sorted mails received in [since, until), newest first.
+    pub fn mail_items(&self, since: i64, until: i64) -> Result<Vec<MailItem>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT account_id, msg_id, received_at, from_name, from_email, subject, link, unread, analysis_json \
+             FROM mail_items WHERE received_at >= ?1 AND received_at < ?2 ORDER BY received_at DESC",
+        )?;
+        let rows = st.query_map(params![since, until], |r| {
+            let analysis: String = r.get(8)?;
+            Ok(MailItem {
+                account_id: r.get(0)?,
+                msg_id: r.get(1)?,
+                received_at: r.get(2)?,
+                from_name: r.get(3)?,
+                from_email: r.get(4)?,
+                subject: r.get(5)?,
+                link: r.get(6)?,
+                unread: r.get::<_, i64>(7)? != 0,
+                analysis: serde_json::from_str(&analysis).unwrap_or(serde_json::Value::Null),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Drops sorted mails of the period that are no longer in the inbox (archived or deleted since).
+    pub fn remove_mail_items_not_in(&self, account_id: i64, since: i64, until: i64, keep: &std::collections::HashSet<String>) -> Result<usize> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT msg_id FROM mail_items WHERE account_id = ?1 AND received_at >= ?2 AND received_at < ?3")?;
+        let gone: Vec<String> = st
+            .query_map(params![account_id, since, until], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        for id in &gone {
+            c.execute("DELETE FROM mail_items WHERE account_id = ?1 AND msg_id = ?2", params![account_id, id])?;
+        }
+        Ok(gone.len())
+    }
+
+    pub fn prune_mail_items(&self, before: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM mail_items WHERE received_at < ?1", params![before])?;
+        Ok(())
+    }
+
+    /// Ticks an action of a sorted mail done (or not).
+    pub fn set_mail_action_done(&self, account_id: i64, msg_id: &str, index: usize, done: bool) -> Result<()> {
+        let c = self.conn();
+        let json: Option<String> = c
+            .query_row("SELECT analysis_json FROM mail_items WHERE account_id = ?1 AND msg_id = ?2", params![account_id, msg_id], |r| r.get(0))
+            .optional()?;
+        let Some(json) = json else { anyhow::bail!("That mail is no longer in the list.") };
+        let mut v: serde_json::Value = serde_json::from_str(&json)?;
+        let Some(action) = v["actions"].get_mut(index) else { anyhow::bail!("That action is no longer in the list.") };
+        action["done"] = serde_json::Value::Bool(done);
+        c.execute(
+            "UPDATE mail_items SET analysis_json = ?3 WHERE account_id = ?1 AND msg_id = ?2",
+            params![account_id, msg_id, v.to_string()],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +713,45 @@ mod tests {
         assert_eq!(db.search_meetings("priya").unwrap(), vec![id]);
         assert!(db.search_meetings("homework").unwrap().is_empty());
         assert!(db.search_meetings("qwen").unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mail_accounts_and_sorted_mail() {
+        let (path, db) = temp_db("mail");
+        let id = db.upsert_mail_account("google", "me@gmail.com", "", b"sealed-1").unwrap();
+        db.set_mail_needs_sign_in(id, true).unwrap();
+        // Connecting again keeps the id, saves the new sign-in and clears "sign in again".
+        assert_eq!(db.upsert_mail_account("google", "me@gmail.com", "Me", b"sealed-2").unwrap(), id);
+        let accounts = db.mail_accounts().unwrap();
+        assert_eq!((accounts.len(), accounts[0].name.as_str(), accounts[0].needs_sign_in), (1, "Me", false));
+        assert_eq!(db.mail_account_secret(id).unwrap().unwrap(), b"sealed-2");
+        let item = |msg: &str, at: i64| MailItem {
+            account_id: id,
+            msg_id: msg.into(),
+            received_at: at,
+            from_name: "Priya".into(),
+            from_email: "p@example.com".into(),
+            subject: "Form".into(),
+            link: "https://mail.google.com/mail/#all/1".into(),
+            unread: true,
+            analysis: serde_json::json!({ "kind": "action", "summary": "s", "actions": [{ "task": "Send form", "due": "", "done": false }] }),
+        };
+        for (m, at) in [("a", 100), ("b", 200), ("c", 300)] {
+            db.put_mail_item(&item(m, at)).unwrap();
+        }
+        db.set_mail_action_done(id, "b", 0, true).unwrap();
+        assert!(db.set_mail_action_done(id, "b", 5, true).is_err());
+        let shown = db.mail_items(150, 400).unwrap();
+        assert_eq!(shown.iter().map(|i| i.msg_id.as_str()).collect::<Vec<_>>(), vec!["c", "b"]);
+        assert_eq!(shown[1].analysis["actions"][0]["done"], true);
+        // "c" was archived: dropped from the period; "a" is outside it and stays.
+        let keep: std::collections::HashSet<String> = ["b".to_string()].into();
+        assert_eq!(db.remove_mail_items_not_in(id, 150, 400, &keep).unwrap(), 1);
+        assert_eq!(db.mail_item_ids(id).unwrap(), ["a".to_string(), "b".to_string()].into());
+        db.delete_mail_account(id).unwrap();
+        assert!(db.mail_accounts().unwrap().is_empty() && db.mail_item_ids(id).unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

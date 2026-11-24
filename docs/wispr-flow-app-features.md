@@ -62,7 +62,9 @@ The **Ours** column says how wfaster covers each feature **offline**:
 | Rate this summary | Helpful / Not helpful | Later |
 | Bottom bar | **Resume** (continue recording into the same meeting) + "Ask anything, or type / for Skills" | MVP: Resume. Later: Ask |
 | Tasks | Action items stored as a per-meeting **Todos** list | MVP: homework checklist with done ticks |
-| (ours) Videos and lectures | Flow only takes notes for calls | **Done (0.1.6)**: a browser (YouTube, Coursera, NPTEL, ...) or video player playing sound for 30 s starts notes and captions, titled after the video; stops 2 min after it goes quiet; music sites skipped; Settings toggle "Take notes for videos and lectures" |
+| (ours) What starts notes | Flow starts for any call | Only Google Meet, Teams and Zoom calls start notes by themselves (in a browser only while it uses the microphone). Every other call app, video and lecture is started by hand |
+| (ours) Videos and lectures | Flow only takes notes for calls | Started by hand with **Video or lecture**: computer sound only, titled after the video; stops 2 min after it goes quiet. (0.1.6 started by itself for any video; removed at the user's request) |
+| (ours) Email actions | Flow's Gmail connector only feeds context to summaries (online) | **Built, hidden until the app IDs are set; not tried on a real mailbox yet**: connect Gmail / Google Mail and Outlook / Hotmail / Live with the providers' own read-only sign-in in the default browser; "Read my email" for last 24 hours, yesterday, last 2 (default) / 3 / 7 / 14 / 28 days; the local AI sorts each mail into To do (actions + due), For your information, Skipped; Gmail Promotions/Social, code mails and AI-steering mails sorted by rules. Setup: docs/email-sign-in-setup.md |
 | (ours) Live captions | Flow has none: the transcript is only in the Transcript tab | **Done (0.1.4)**: caption bar on top of the screen while notes are taken, lines labelled You / Others, "…" and level meters while someone talks, folds into a click-to-open "Transcribing" chip, appears and goes away with the call |
 
 ## 5. Insights

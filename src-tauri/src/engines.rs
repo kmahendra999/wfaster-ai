@@ -11,7 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::Mutex;
@@ -72,6 +73,17 @@ pub struct Engines {
     http: reqwest::Client,
     whisper: Mutex<HashMap<String, Server>>,
     llama: Mutex<HashMap<LlmRole, (String, Server)>>,
+    /// Jobs using the notes model now (meeting notes, email sorting): `stop_llama` waits for all of them.
+    notes_holds: Arc<AtomicUsize>,
+}
+
+/// While alive, the notes model is not stopped (see `Engines::hold_notes`).
+pub struct NotesHold(Arc<AtomicUsize>);
+
+impl Drop for NotesHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// About two thirds of the logical cores: on an i9-12900K (24 threads) that is 16, which measured
@@ -135,7 +147,20 @@ impl Engines {
             .timeout(Duration::from_secs(30 * 60))
             .build()
             .expect("http client");
-        Self { app, http, whisper: Mutex::new(HashMap::new()), llama: Mutex::new(HashMap::new()) }
+        Self {
+            app,
+            http,
+            whisper: Mutex::new(HashMap::new()),
+            llama: Mutex::new(HashMap::new()),
+            notes_holds: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Keeps the notes model running until the returned hold is dropped, so another job finishing meanwhile
+    /// does not stop it in the middle of this one.
+    pub fn hold_notes(&self) -> NotesHold {
+        self.notes_holds.fetch_add(1, Ordering::SeqCst);
+        NotesHold(self.notes_holds.clone())
     }
 
     fn spawn(&self, engine: &str, args: &[String], log_name: &str) -> Result<(Child, PathBuf)> {
@@ -352,8 +377,12 @@ impl Engines {
         })
     }
 
-    /// Free the notes model's memory once the notes are written (the dictation model stays warm).
+    /// Free the notes model's memory once the notes are written (the dictation model stays warm). Does nothing
+    /// while another job holds the model (`hold_notes`); the last one to finish stops it.
     pub async fn stop_llama(&self) {
-        self.llama.lock().await.remove(&LlmRole::Notes);
+        let mut map = self.llama.lock().await;
+        if self.notes_holds.load(Ordering::SeqCst) == 0 {
+            map.remove(&LlmRole::Notes);
+        }
     }
 }

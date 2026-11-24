@@ -3,9 +3,11 @@
 Offline meeting notes and dictation for Windows. Everything runs on the PC: no account, no word limits, and no audio,
 transcript or note ever leaves the machine.
 
-- **Meeting notetaker**: detects when Zoom, Teams, Slack, WhatsApp, Discord, Webex or a browser call starts using the
-  microphone, records your mic ("You") and the computer audio ("Others") without a bot, shows a live transcript, then
-  writes a summary, key points, decisions, homework (action items with owner and due date) and open questions.
+- **Meeting notetaker**: starts by itself only for Google Meet, Microsoft Teams and Zoom calls (in a browser only while
+  it uses the microphone), records your mic ("You") and the computer audio ("Others") without a bot, shows a live
+  transcript, then writes a summary, key points, decisions, homework (action items with owner and due date) and open
+  questions. Everything else is started by hand: **Start notes** for any other call, **Video or lecture** for a YouTube
+  or offline video (computer sound only; stops 2 minutes after the video goes quiet).
   Each meeting has three tabs like Wispr Flow's: **My thoughts** (a private notepad the AI uses as hints),
   **Transcript** (speaker turns as chat bubbles; search, copy, edit or delete a line) and **Summary** (reading time,
   copy). **Resume** keeps recording into a finished meeting; meetings can be searched by title, notes or transcript.

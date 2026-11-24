@@ -89,8 +89,6 @@ export interface Settings {
   autoDetect: boolean;
   autoStart: boolean;
   autoStop: boolean;
-  /** Also take notes when a video or lecture plays (browser or video player, 30 s, not music sites). */
-  autoVideos: boolean;
   /** Write the summary by itself when a meeting ends (off: only when the user clicks Write summary). */
   autoSummary: boolean;
   captureSystemAudio: boolean;
@@ -122,7 +120,64 @@ export interface Settings {
   /** Alt + Shift + Z types the last dictation again. */
   pasteLastShortcut: boolean;
   muteWhileDictating: boolean;
+  /** Email actions: the period read ("24h", "yesterday", "2d", "3d", "7d", "14d", "28d"). */
+  mailPeriod: string;
 }
+
+// ---------------------------------------------------------------- email actions
+
+export type MailProvider = "google" | "microsoft";
+
+export interface MailAccount {
+  id: number;
+  provider: MailProvider;
+  email: string;
+  name: string;
+  addedAt: number;
+  /** Google or Microsoft ended wfaster's access: connect again. */
+  needsSignIn: boolean;
+}
+
+export interface MailAction {
+  task: string;
+  due: string;
+  done?: boolean;
+}
+
+export interface MailItem {
+  accountId: number;
+  msgId: string;
+  receivedAt: number;
+  fromName: string;
+  fromEmail: string;
+  subject: string;
+  link: string;
+  unread: boolean;
+  analysis: { kind: "action" | "info" | "skip"; summary: string; actions: MailAction[]; by?: "ai" | "rule" };
+}
+
+export interface MailProgress {
+  running: boolean;
+  stage: "" | "fetch" | "sort" | "done";
+  account: string;
+  done: number;
+  total: number;
+  period: string;
+  problems: string[];
+  capped: boolean;
+  error: string | null;
+  finishedAt: number | null;
+}
+
+export const MAIL_PERIODS: [string, string][] = [
+  ["24h", "Last 24 hours"],
+  ["yesterday", "Yesterday"],
+  ["2d", "Last 2 days"],
+  ["3d", "Last 3 days"],
+  ["7d", "Last 7 days"],
+  ["14d", "Last 14 days"],
+  ["28d", "Last 28 days"],
+];
 
 /** A name or word spelled the user's way; `heard` = what speech-to-text writes instead (comma-separated). */
 export interface DictWord {
@@ -252,7 +307,7 @@ export interface ModelsInfo {
 }
 
 export type PromptPayload =
-  | { kind: "detected"; app: string; video?: boolean }
+  | { kind: "detected"; app: string }
   | { kind: "started"; app: string; meetingId: number }
   | { kind: "ready"; meetingId: number; title: string }
   | { kind: "transcript"; meetingId: number; title: string }
@@ -262,6 +317,8 @@ export type PromptPayload =
 export const api = {
   status: () => invoke<Status>("get_status"),
   start: (appName?: string) => invoke<number>("start_notes", { appName: appName ?? null }),
+  /** Notes for a video or lecture: computer sound only, titled after the video that is playing. */
+  startVideo: () => invoke<number>("start_video"),
   stop: () => invoke<void>("stop_notes"),
   meetings: () => invoke<Meeting[]>("list_meetings"),
   meeting: (id: number, pass?: "live" | "refined") => invoke<MeetingDetail>("get_meeting", { id, pass: pass ?? null }),
@@ -291,6 +348,21 @@ export const api = {
   captions: () => invoke<{ collapsed: boolean; shown: boolean }>("get_captions"),
   setCaptionsCollapsed: (collapsed: boolean) => invoke<void>("set_captions_collapsed", { collapsed }),
   deleteDictation: (id: number) => invoke<void>("delete_dictation", { id }),
+  /** Which providers this copy of wfaster can sign in to. */
+  mailSetup: () => invoke<Record<MailProvider, boolean>>("mail_setup"),
+  mailAccounts: () => invoke<MailAccount[]>("mail_accounts"),
+  /** Opens Google's or Microsoft's sign-in in the default browser; resolves when access was allowed. */
+  mailConnect: (provider: MailProvider) => invoke<MailAccount>("mail_connect", { provider }),
+  mailCancelSignIn: () => invoke<void>("mail_cancel_sign_in"),
+  mailDisconnect: (id: number) => invoke<void>("mail_disconnect", { id }),
+  /** Starts reading the inbox; progress arrives as "mail-progress" events. */
+  mailRead: (period: string) => invoke<void>("mail_read", { period }),
+  mailStop: () => invoke<void>("mail_stop"),
+  mailProgress: () => invoke<MailProgress>("mail_progress"),
+  mailItems: (period: string) => invoke<MailItem[]>("mail_items", { period }),
+  mailActionDone: (accountId: number, msgId: string, index: number, done: boolean) =>
+    invoke<void>("mail_action_done", { accountId, msgId, index, done }),
+  mailOpen: (link: string) => invoke<void>("mail_open", { link }),
 };
 
 export function on<T>(event: string, cb: (payload: T) => void): () => void {

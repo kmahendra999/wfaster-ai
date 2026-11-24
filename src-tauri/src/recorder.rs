@@ -554,6 +554,8 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
                 continue; // deleted meanwhile
             };
             let (_, refine, summary) = job.plan(settings.auto_refine, settings.auto_summary, meeting.notes.is_some());
+            // Email sorting may use the notes model at the same time: neither stops it under the other.
+            let hold = engines.hold_notes();
             let exists = |db: &Arc<Db>| db.get_meeting(id).ok().flatten().is_some();
             if refine {
                 let _ = db.set_status(id, "refining", None);
@@ -571,6 +573,7 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
                 let _ = db.set_status(id, "done", None);
                 emit_meeting(&app, id);
                 crate::notify_transcript_ready(&app, id);
+                drop(hold);
                 if rx.is_empty() {
                     engines.stop_llama().await; // started by an earlier job that had more work queued
                 }
@@ -589,6 +592,7 @@ pub fn spawn_post_worker(app: AppHandle, mut rx: tokio::sync::mpsc::UnboundedRec
                 }
             }
             emit_meeting(&app, id);
+            drop(hold);
             // Give the RAM back unless more work is queued.
             if rx.is_empty() {
                 engines.stop_llama().await;
